@@ -1038,6 +1038,7 @@ export function validateConfig(config: MoqtPlayerConfig): void {
   if (config.publisherWaitMs !== undefined && (!Number.isFinite(config.publisherWaitMs) || config.publisherWaitMs < 0)) {
     throw new RangeError('publisherWaitMs must be finite and >= 0 (0 disables)');
   }
+
   // livenessTimeoutMs: >= 0 (0 disables the liveness monitor)
   if (config.livenessTimeoutMs !== undefined && config.livenessTimeoutMs < 0) {
     throw new RangeError(`livenessTimeoutMs must be >= 0 (0 disables), got ${config.livenessTimeoutMs}`);
