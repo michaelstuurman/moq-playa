@@ -1657,6 +1657,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     const prelicenseMinutes = Number(params.get('prelicense') ?? '10');
     if (drmConfig && !drmConfig.keySystem?.startsWith('com.apple.fps') && prelicenseMinutes > 0) {
         const scheduled = new Set<string>();
+        let licensed = 0;
         on('catalog_raw', (e) => {
             if (!e.text) return;
             for (const key of announcedKeys(e.text, WIDEVINE_SYSTEM_ID)) {
@@ -1664,13 +1665,17 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
                 scheduled.add(key.kid);
                 const delay = prelicenseDelay(key.validFrom, Date.now(), prelicenseMinutes * 60_000, 60_000, Math.random());
                 log(`[DRM] next key ${key.kid} from ${new Date(key.validFrom).toISOString()}: license in ${Math.round(delay / 1000)} s`);
-                afterDelay(delay, () => {
+                // MediaKeys may still be starting (a viewer who joins shortly
+                // before the change): try a few times, as for FairPlay below.
+                const attempt = (left: number): void => {
                     if (!playbackOwnerIsCurrent(p, epoch, player, playEpoch)) return;
-                    drmSessionCache.prelicense(drmConfig, 'cenc', key.pssh).then(
-                        (done) => log(`[DRM] next key ${key.kid} ${done ? 'licensed' : 'not prelicensed (no MediaKeys yet)'}`),
-                        (err) => log(`[DRM] next key ${key.kid} license failed: ${String(err)}`),
-                    );
-                }, () => !playbackOwnerIsCurrent(p, epoch, player, playEpoch));
+                    drmSessionCache.prelicense(drmConfig, 'cenc', key.pssh).then((done) => {
+                        if (done) log(`[DRM] next key ${key.kid} licensed ahead (${++licensed} of ${scheduled.size})`);
+                        else if (left === 0) log(`[DRM] next key ${key.kid} not licensed ahead (no MediaKeys); ${licensed} of ${scheduled.size}`);
+                        else setTimeout(() => attempt(left - 1), 3000);
+                    }, (err) => log(`[DRM] next key ${key.kid} license failed: ${String(err)}`));
+                };
+                afterDelay(delay, () => attempt(3), () => !playbackOwnerIsCurrent(p, epoch, player, playEpoch));
             }
         });
     }

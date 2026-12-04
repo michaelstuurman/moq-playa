@@ -2633,7 +2633,18 @@ export class MseMediaSource implements MediaSourceLike {
     // The element waits for a key right after a key licensed ahead was
     // reused: the browser did not take that key for this content. Drop the
     // session and request a license from the content's own initialization.
-    if (event.type === 'waitingforkey' && this.prelicensedReuses.length > 0) {
+    // Not while another track still waits for its own license (a late joiner
+    // whose other key was not licensed ahead): that request explains the wait,
+    // and the browser raises waitingforkey again if playback stays blocked
+    // once it is answered.
+    const reused = new Set(this.prelicensedReuses.map((r) => r.session));
+    let pending = false;
+    for (const session of this.keySessions.keys()) {
+      if (!reused.has(session) && session.keyStatuses.size === 0) pending = true;
+    }
+    if (event.type === 'waitingforkey' && reused.size > 0 && pending) {
+      this.logDebug('[DRM] waitingforkey while another license request is open: keeping the key licensed ahead');
+    } else if (event.type === 'waitingforkey' && this.prelicensedReuses.length > 0) {
       // The playhead reaches the new initialization a buffer length after the
       // reuse, later still after a stall or in a background tab: a wide window.
       const recent = this.prelicensedReuses.filter((r) => performance.now() - r.at < 60_000);

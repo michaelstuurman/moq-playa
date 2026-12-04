@@ -4496,12 +4496,23 @@ describe('MseMediaSource DRM lifecycle', () => {
                 // Already licensed ahead: asking again requests nothing.
                 await expect(cache.prelicenseFairplay(drm, new Map([[hexKid(0xa), hexKid(0xb)]]))).resolves.toBe(1);
                 expect(env.sessions).toHaveLength(sessions);
-                // The browser does not take that key (waitingforkey right after the reuse):
+                // Another track still waits for its own license (its key was not
+                // licensed ahead): that explains a waitingforkey, the reused session stays.
+                await encrypted(sinf(0xe, 'mp4a'));
+                const other = env.sessions.at(-1)!;
+                expect(env.sessions).toHaveLength(sessions + 1);
+                env.video.dispatch({ type: 'waitingforkey' } as unknown as Event);
+                await settle();
+                expect(next.close).not.toHaveBeenCalled();
+                expect(env.sessions).toHaveLength(sessions + 1);
+                env.message(other); await settle();
+                other.setStatus(0xe, 'usable');
+                // The browser does not take that key (waitingforkey with no request open):
                 // the session is dropped and the content's own sinf requests a license.
                 env.video.dispatch({ type: 'waitingforkey' } as unknown as Event);
                 await settle();
                 expect(next.close).toHaveBeenCalled();
-                expect(env.sessions).toHaveLength(sessions + 1);
+                expect(env.sessions).toHaveLength(sessions + 2);
                 const fallback = env.sessions.at(-1)!;
                 expect(sinfKeyId(new Uint8Array(fallback.generateRequest.mock.calls[0]![1] as Uint8Array))).toBe(hexKid(0xb));
                 expect(new TextDecoder().decode(new Uint8Array(fallback.generateRequest.mock.calls[0]![1] as Uint8Array)))
