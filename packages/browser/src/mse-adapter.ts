@@ -2650,11 +2650,9 @@ export class MseMediaSource implements MediaSourceLike {
 
   /** Drops the sessions licensed ahead that were just reused and requests a license from the content's own initialization. */
   private dropUnusedPrelicensed(): void {
-    // The playhead reaches the new initialization a buffer length after the
-    // reuse, later still after a stall or in a background tab: a wide window.
-    const recent = this.prelicensedReuses.filter((r) => performance.now() - r.at < 60_000);
+    const reuses = this.prelicensedReuses;
     this.prelicensedReuses = [];
-    for (const r of recent) {
+    for (const r of reuses) {
       if (!this.keySessions.has(r.session)) continue;
       this.logWarn('[DRM] key licensed ahead was not used (waitingforkey); requesting a license frma=%s', describeFrma(r.initData));
       this.retireKeySession(r.session);
@@ -2683,7 +2681,7 @@ export class MseMediaSource implements MediaSourceLike {
    */
   private settleDeferredKeyFallback = (): void => {
     if (!this.deferredKeyFallback || this.destroyed) return;
-    if (!this.prelicensedReuses.some((r) => performance.now() - r.at < 60_000)) {
+    if (this.prelicensedReuses.length === 0) {
       this.deferredKeyFallback = false;
       return;
     }
@@ -2698,9 +2696,12 @@ export class MseMediaSource implements MediaSourceLike {
       if (this.pendingKeySessions().length > 0 || this.video.paused) return;
       // A seek (the user's, or a stall recovery step) moves the playhead
       // without playback: watch for another second.
-      // A stall recovery or live-edge step may seek every second: after a few
-      // restarts the standing playhead is taken as blocked all the same.
-      if ((this.deferredKeyFallbackSeeked || this.video.seeking) && this.deferredKeyFallbackRestarts < 3) {
+      // A seek that started within the second moved the playhead without
+      // playback: watch once more, a few times at most (a stall recovery or
+      // live-edge step may seek every second). A seek still running after a
+      // full second is not a reason to wait: without its key the target frame
+      // cannot be decoded, so that seek never ends.
+      if (this.deferredKeyFallbackSeeked && this.deferredKeyFallbackRestarts < 3) {
         this.deferredKeyFallbackRestarts++;
         this.settleDeferredKeyFallback();
         return;
@@ -2724,12 +2725,24 @@ export class MseMediaSource implements MediaSourceLike {
     // whose other key was not licensed ahead): that request explains the wait.
     // The event is then set aside and looked at again whenever a session gets
     // its key statuses or leaves (settleDeferredKeyFallback).
+    // The playhead reaches the new initialization a buffer length after the
+    // reuse, later still after a stall or in a background tab: a wide window,
+    // measured at the event (a set-aside event keeps its sessions however
+    // long a pause or a slow request then takes).
+    if (event.type === 'waitingforkey') {
+      this.prelicensedReuses = this.prelicensedReuses.filter((r) => this.deferredKeyFallback || performance.now() - r.at < 60_000);
+    }
     if (event.type === 'waitingforkey' && this.prelicensedReuses.length > 0) {
       const pending = this.pendingKeySessions();
       if (pending.length > 0) {
         this.logDebug('[DRM] waitingforkey while another license request is open: keeping the key licensed ahead');
         if (!this.deferredKeyFallback) this.deferredKeyFallbackRestarts = 0;
         this.deferredKeyFallback = true;
+        // A watch already running started from an older playhead position.
+        if (this.deferredKeyFallbackTimer !== null) {
+          clearTimeout(this.deferredKeyFallbackTimer);
+          this.deferredKeyFallbackTimer = null;
+        }
       } else {
         this.deferredKeyFallback = false;
         this.dropUnusedPrelicensed();
@@ -2822,21 +2835,28 @@ export class MseMediaSource implements MediaSourceLike {
       state ? describeFrma(state.initData) : 'unknown session');
     if (!this.drmConfig || !state || this.destroyed) return;
     const live = (): boolean => !this.destroyed && this.keySessions.get(session) === state;
+    let timedOut = false;
     try {
       const url = isFairplay(this.drmConfig.keySystem)
         ? fairplayLicenseUrl(this.drmConfig.licenseUrl, state.initData)
         : this.drmConfig.licenseUrl;
       // A request that never answers, or whose body never ends, would leave
       // the session without a key for good (and a waitingforkey fallback
-      // waiting on it): give up after 30 s.
-      let timedOut = false;
-      const timer = setTimeout(() => { timedOut = true; state.abort.abort(); }, 30_000);
+      // waiting on it): give up after 30 s. The request has its own abort
+      // signal, tied to the session's, so a renewal that times out does not
+      // end a session whose key still works. update() is the CDM's own step
+      // and is not covered.
+      const request = new AbortController();
+      const onSessionAbort = (): void => request.abort();
+      if (state.abort.signal.aborted) request.abort();
+      else state.abort.signal.addEventListener('abort', onSessionAbort, { once: true });
+      const timer = setTimeout(() => { timedOut = true; request.abort(); }, 30_000);
       let license: ArrayBuffer;
       try {
         const response = await fetch(url, {
           method: 'POST',
           body: event.message,
-          signal: state.abort.signal,
+          signal: request.signal,
         });
         if (!live()) return;
         this.logDebug('[DRM] license POST: %d frma=%s', response.status, describeFrma(state.initData));
@@ -2848,20 +2868,26 @@ export class MseMediaSource implements MediaSourceLike {
         license = await Promise.race([
           response.arrayBuffer(),
           new Promise<never>((_, reject) => {
-            if (state.abort.signal.aborted) reject(new Error('aborted'));
-            else state.abort.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+            if (request.signal.aborted) reject(new Error('aborted'));
+            else request.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
           }),
         ]);
       } catch (err) {
         throw timedOut ? new Error('License request timed out after 30 s') : err;
       } finally {
         clearTimeout(timer);
+        state.abort.signal.removeEventListener('abort', onSessionAbort);
       }
       if (!live()) return;
       await session.update(new Uint8Array(license));
       this.logDebug('[DRM] update(%d bytes) done', license.byteLength);
     } catch (err) {
       if (!live()) return;
+      if (timedOut && session.keyStatuses.size > 0) {
+        // A renewal: the session still holds its key; the CDM asks again.
+        this.logWarn('[DRM] license renewal timed out; keeping the session frma=%s', describeFrma(state.initData));
+        return;
+      }
       this.retireKeySession(session);
       this.reportDrmError('license', err);
     }

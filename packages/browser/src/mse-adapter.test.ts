@@ -4701,6 +4701,70 @@ describe('MseMediaSource DRM lifecycle', () => {
                 }
             });
 
+            it('a seek that never ends counts as blocked after one second', async () => {
+                try {
+                    const { cache, env, next, other } = await setAside();
+                    // The start seek cannot finish without its key: seeking stays true.
+                    env.video.seeking = true;
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    await vi.advanceTimersByTimeAsync(1100); await settle();
+                    expect(next.close).toHaveBeenCalled();
+                    cache.close();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it('a set-aside waitingforkey is settled when the open request cannot even be generated', async () => {
+                try {
+                    const { cache, env, next, other, encrypted } = await setAside();
+                    // A further session whose generateRequest fails: it leaves without a closed event.
+                    env.keys.createSession.mockImplementationOnce(() => {
+                        const session = new KeySession();
+                        session.generateRequest = vi.fn(async () => { throw new Error('unsupported init data'); });
+                        session.close = vi.fn(async () => { throw new Error('not callable'); });
+                        env.sessions.push(session);
+                        return session;
+                    });
+                    await encrypted(sinf(0xf, 'mp4a'));
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    await vi.advanceTimersByTimeAsync(1100); await settle();
+                    expect(next.close).toHaveBeenCalled();
+                    cache.close();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it('a renewal that times out keeps the session and its key', async () => {
+                const env = setup(undefined, undefined, { keySystem: 'com.apple.fps' });
+                let hang = false;
+                vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => hang
+                    ? new Promise((_resolve, reject) => { init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))); })
+                    : Promise.resolve({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(1) })));
+                vi.stubGlobal('URL', Object.assign(RealURL, { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} }));
+                env.video.dispatch({ type: 'encrypted', initDataType: 'sinf', initData: sinf(0xa).slice().buffer } as unknown as Event);
+                await settle();
+                const session = env.sessions.at(-1)!;
+                env.message(session); await settle();
+                session.setStatus(0xa, 'usable');
+                vi.useFakeTimers();
+                try {
+                    hang = true;
+                    env.message(session); await settle();
+                    await vi.advanceTimersByTimeAsync(30_100); await settle();
+                    expect(session.close).not.toHaveBeenCalled();
+                    // The session still answers a later renewal.
+                    hang = false;
+                    env.message(session); await settle();
+                    expect(session.update).toHaveBeenCalledTimes(2);
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
             it('a seek while the playhead is watched does not count as playback', async () => {
                 try {
                     const { cache, env, next, other } = await setAside();
