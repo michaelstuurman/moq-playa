@@ -1196,6 +1196,8 @@ export class MseMediaSource implements MediaSourceLike {
       const elementState = state;
       this.video.addEventListener('encrypted', this.handleEncrypted);
       this.video.addEventListener('waitingforkey', this.handleWaitingForKey);
+      this.video.addEventListener('playing', this.settleDeferredKeyFallback);
+      this.video.addEventListener('seeking', this.handleSeekingForKeyFallback);
       this.video.addEventListener('webkitneedkey', this.handleWaitingForKey);
       this.mediaKeysReady = Promise.resolve().then(() => this.setupMediaKeys(config, elementState));
     }
@@ -2501,6 +2503,8 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.removeEventListener('error', this.handleVideoError);
     this.video.removeEventListener('encrypted', this.handleEncrypted);
     this.video.removeEventListener('waitingforkey', this.handleWaitingForKey);
+    this.video.removeEventListener('playing', this.settleDeferredKeyFallback);
+    this.video.removeEventListener('seeking', this.handleSeekingForKeyFallback);
     this.video.removeEventListener('webkitneedkey', this.handleWaitingForKey);
     for (const session of this.keySessions.keys()) this.releaseKeySession(session);
     this.mediaKeys = null;
@@ -2655,23 +2659,45 @@ export class MseMediaSource implements MediaSourceLike {
     }
   }
 
+  /** A seek ran while the playhead was being watched (settleDeferredKeyFallback). */
+  private deferredKeyFallbackSeeked = false;
+  private handleSeekingForKeyFallback = (): void => {
+    if (this.deferredKeyFallbackTimer !== null) this.deferredKeyFallbackSeeked = true;
+  };
+
   /**
-   * A set-aside waitingforkey, once no license request is open any more: the
-   * browser raises waitingforkey only when playback becomes blocked, not again
-   * while it stays blocked, so nothing else would start the fallback. Playback
-   * gets a moment to resume with the license that just arrived; if the
-   * playhead has not moved by then, the key licensed ahead was the one missing.
+   * A set-aside waitingforkey, looked at again: the browser raises
+   * waitingforkey only when playback becomes blocked, not again while it stays
+   * blocked, so nothing else would start the fallback. Called whenever a held
+   * session gets key statuses or leaves (holdKeySession, retireKeySession, a
+   * revocation) and when playback starts. Once no license request is open,
+   * playback gets a second to resume with the license that just arrived; if
+   * the playhead stands still, the key licensed ahead was the one missing.
+   * Paused, or with a request open again, the event stays set aside.
    */
   private settleDeferredKeyFallback = (): void => {
     if (!this.deferredKeyFallback || this.destroyed) return;
-    if (this.pendingKeySessions().length > 0) return;
-    this.deferredKeyFallback = false;
-    if (this.deferredKeyFallbackTimer !== null) clearTimeout(this.deferredKeyFallbackTimer);
+    if (!this.prelicensedReuses.some((r) => performance.now() - r.at < 60_000)) {
+      this.deferredKeyFallback = false;
+      return;
+    }
+    if (this.deferredKeyFallbackTimer !== null) return;
+    if (this.pendingKeySessions().length > 0 || this.video.paused) return;
     const at = this.video.currentTime;
+    this.deferredKeyFallbackSeeked = false;
     this.deferredKeyFallbackTimer = setTimeout(() => {
       this.deferredKeyFallbackTimer = null;
-      if (this.destroyed || this.prelicensedReuses.length === 0) return;
-      if (this.video.paused || this.video.currentTime > at) return;
+      if (this.destroyed || !this.deferredKeyFallback) return;
+      // A request opened or playback paused meanwhile: settled again later.
+      if (this.pendingKeySessions().length > 0 || this.video.paused) return;
+      // A seek (the user's, or a stall recovery step) moves the playhead
+      // without playback: watch for another second.
+      if (this.deferredKeyFallbackSeeked || this.video.seeking) {
+        this.settleDeferredKeyFallback();
+        return;
+      }
+      this.deferredKeyFallback = false;
+      if (this.video.currentTime > at) return;
       this.dropUnusedPrelicensed();
     }, 1000);
   };
@@ -2682,17 +2708,13 @@ export class MseMediaSource implements MediaSourceLike {
     // session and request a license from the content's own initialization.
     // Not while another track still waits for its own license (a late joiner
     // whose other key was not licensed ahead): that request explains the wait.
-    // The event is then set aside and looked at again when that request is
-    // answered or its session ends (settleDeferredKeyFallback).
+    // The event is then set aside and looked at again whenever a session gets
+    // its key statuses or leaves (settleDeferredKeyFallback).
     if (event.type === 'waitingforkey' && this.prelicensedReuses.length > 0) {
       const pending = this.pendingKeySessions();
       if (pending.length > 0) {
         this.logDebug('[DRM] waitingforkey while another license request is open: keeping the key licensed ahead');
         this.deferredKeyFallback = true;
-        for (const session of pending) {
-          session.addEventListener('keystatuseschange', this.settleDeferredKeyFallback);
-          void session.closed.then(() => queueMicrotask(this.settleDeferredKeyFallback));
-        }
       } else {
         this.deferredKeyFallback = false;
         this.dropUnusedPrelicensed();
@@ -2789,35 +2811,43 @@ export class MseMediaSource implements MediaSourceLike {
       const url = isFairplay(this.drmConfig.keySystem)
         ? fairplayLicenseUrl(this.drmConfig.licenseUrl, state.initData)
         : this.drmConfig.licenseUrl;
-      // A request that never answers would leave the session without a key
-      // for good (and a waitingforkey fallback waiting on it): give up after 30 s.
+      // A request that never answers, or whose body never ends, would leave
+      // the session without a key for good (and a waitingforkey fallback
+      // waiting on it): give up after 30 s.
       let timedOut = false;
       const timer = setTimeout(() => { timedOut = true; state.abort.abort(); }, 30_000);
-      let response: Response;
+      let license: ArrayBuffer;
       try {
-        response = await fetch(url, {
+        const response = await fetch(url, {
           method: 'POST',
           body: event.message,
           signal: state.abort.signal,
         });
+        if (!live()) return;
+        this.logDebug('[DRM] license POST: %d frma=%s', response.status, describeFrma(state.initData));
+        if (!response.ok) {
+          throw new Error(`License server returned ${response.status} ${response.statusText}`);
+        }
+        // The abort signal ends a body still being read in a browser; the race
+        // also ends the wait where it does not.
+        license = await Promise.race([
+          response.arrayBuffer(),
+          new Promise<never>((_, reject) => {
+            if (state.abort.signal.aborted) reject(new Error('aborted'));
+            else state.abort.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          }),
+        ]);
       } catch (err) {
         throw timedOut ? new Error('License request timed out after 30 s') : err;
       } finally {
         clearTimeout(timer);
       }
       if (!live()) return;
-      this.logDebug('[DRM] license POST: %d frma=%s', response.status, describeFrma(state.initData));
-      if (!response.ok) {
-        throw new Error(`License server returned ${response.status} ${response.statusText}`);
-      }
-      const license = await response.arrayBuffer();
-      if (!live()) return;
       await session.update(new Uint8Array(license));
       this.logDebug('[DRM] update(%d bytes) done', license.byteLength);
     } catch (err) {
       if (!live()) return;
       this.retireKeySession(session);
-      this.settleDeferredKeyFallback();
       this.reportDrmError('license', err);
     }
   };
@@ -2827,6 +2857,8 @@ export class MseMediaSource implements MediaSourceLike {
     const state: DrmSessionState = { initDataType, initData, abort: new AbortController(), cached };
     this.keySessions.set(session, state);
     session.addEventListener('message', this.handleKeyMessage);
+    // One listener per session (the same function is not added twice).
+    session.addEventListener('keystatuseschange', this.settleDeferredKeyFallback);
     // Diagnostics: one listener per session and adapter (a cached session is
     // held again on reuse), logging only a change, removed once destroyed.
     if (this.debug && !this.loggedKeySessions.has(session)) {
@@ -2860,7 +2892,9 @@ export class MseMediaSource implements MediaSourceLike {
       if (!session || !state || state.cached?.revoke !== revoke) return;
       this.keySessions.delete(session);
       session.removeEventListener('message', this.handleKeyMessage);
+      session.removeEventListener('keystatuseschange', this.settleDeferredKeyFallback);
       state.abort.abort();
+      this.settleDeferredKeyFallback();
     };
     entry = bind(revoke);
     return entry ? { entry, revoke } : null;
@@ -2874,9 +2908,11 @@ export class MseMediaSource implements MediaSourceLike {
     session.removeEventListener('message', this.handleKeyMessage);
     state.abort.abort();
     if (state.cached) this.drmConfig?.sessionCache?.drop(state.cached.entry, false);
+    session.removeEventListener('keystatuseschange', this.settleDeferredKeyFallback);
     if (close) {
       try { void session.close().catch(() => {}); } catch { /* Already closed by the CDM. */ }
     }
+    this.settleDeferredKeyFallback();
   }
 
   /** Adapter teardown: hand a retained session back to its cache, else retire it. */
@@ -2888,6 +2924,7 @@ export class MseMediaSource implements MediaSourceLike {
     }
     this.keySessions.delete(session);
     session.removeEventListener('message', this.handleKeyMessage);
+    session.removeEventListener('keystatuseschange', this.settleDeferredKeyFallback);
     // Cancels an in-flight license or renewal; the cache closes a session that never became usable.
     state.abort.abort();
     this.drmConfig?.sessionCache?.release(state.cached.entry, state.cached.revoke);

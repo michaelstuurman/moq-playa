@@ -4572,6 +4572,147 @@ describe('MseMediaSource DRM lifecycle', () => {
                 cache.close();
             });
 
+            // A set-aside waitingforkey: key A in use, key B licensed ahead and reused,
+            // another track's own request (key E) open when the element starts waiting.
+            async function setAside() {
+                const cache = new DrmSessionCache();
+                const certificate = Uint8Array.of(9);
+                const drm = { licenseUrl: 'https://license.example.invalid/fps', keySystem: 'com.apple.fps', serverCertificate: certificate };
+                const env = setup(certificate, undefined, { keySystem: 'com.apple.fps', licenseUrl: drm.licenseUrl, sessionCache: cache });
+                vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) })));
+                vi.stubGlobal('URL', Object.assign(RealURL, { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} }));
+                const encrypted = async (data: Uint8Array) => {
+                    env.video.dispatch({ type: 'encrypted', initDataType: 'sinf', initData: data.slice().buffer } as unknown as Event);
+                    await settle();
+                };
+                await encrypted(sinf(0xa));
+                const current = env.sessions.at(-1)!;
+                env.message(current); await settle();
+                current.setStatus(0xa, 'usable');
+                const ahead = cache.prelicenseFairplay(drm, new Map([[hexKid(0xa), hexKid(0xb)]]));
+                await settle();
+                const next = env.sessions.at(-1)!;
+                env.message(next); await settle();
+                next.setStatus(0xb, 'usable');
+                await expect(ahead).resolves.toBe(1);
+                await encrypted(sinf(0xb, 'avc3'));
+                vi.useFakeTimers();
+                await encrypted(sinf(0xe, 'mp4a'));
+                const other = env.sessions.at(-1)!;
+                env.video.dispatch({ type: 'waitingforkey' } as unknown as Event);
+                await settle();
+                expect(next.close).not.toHaveBeenCalled();
+                return { cache, env, next, other, encrypted };
+            }
+
+            it('a set-aside waitingforkey waits for a request that opened after it', async () => {
+                try {
+                    const { cache, env, next, other, encrypted } = await setAside();
+                    // A third session starts waiting only now (the other track's webkitneedkey).
+                    await encrypted(sinf(0xf, 'mp4a'));
+                    const third = env.sessions.at(-1)!;
+                    expect(third).not.toBe(other);
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    await vi.advanceTimersByTimeAsync(1100); await settle();
+                    expect(next.close).not.toHaveBeenCalled();
+                    // Its license arrives too: nothing is open, the playhead stands still.
+                    env.message(third); await settle();
+                    third.setStatus(0xf, 'usable');
+                    await vi.advanceTimersByTimeAsync(1100); await settle();
+                    expect(next.close).toHaveBeenCalled();
+                    cache.close();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it('a set-aside waitingforkey is settled when the open request fails', async () => {
+                try {
+                    const { cache, env, next, other } = await setAside();
+                    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 403, statusText: 'Forbidden' })));
+                    env.message(other); await settle();
+                    expect(other.close).toHaveBeenCalled();
+                    await vi.advanceTimersByTimeAsync(1100); await settle();
+                    expect(next.close).toHaveBeenCalled();
+                    cache.close();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it('a set-aside waitingforkey survives a pause and is settled when playback starts', async () => {
+                try {
+                    const { cache, env, next, other } = await setAside();
+                    env.video.paused = true;
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    await vi.advanceTimersByTimeAsync(5000); await settle();
+                    expect(next.close).not.toHaveBeenCalled();
+                    env.video.paused = false;
+                    // Playback that the adapter itself started (before startup it pauses a foreign play).
+                    (env.adapter as unknown as { playTriggered: boolean }).playTriggered = true;
+                    env.video.dispatch({ type: 'playing' } as unknown as Event);
+                    await vi.advanceTimersByTimeAsync(1100); await settle();
+                    expect(next.close).toHaveBeenCalled();
+                    cache.close();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it('a seek while the playhead is watched does not count as playback', async () => {
+                try {
+                    const { cache, env, next, other } = await setAside();
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    await vi.advanceTimersByTimeAsync(500);
+                    // A stall recovery step nudges the playhead forward.
+                    (env.video as unknown as { _currentTime: number })._currentTime += 0.2;
+                    env.video.dispatch({ type: 'seeking' } as unknown as Event);
+                    await vi.advanceTimersByTimeAsync(600); await settle();
+                    expect(next.close).not.toHaveBeenCalled();
+                    await vi.advanceTimersByTimeAsync(1100); await settle();
+                    expect(next.close).toHaveBeenCalled();
+                    cache.close();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it('destroying the adapter while the playhead is watched requests nothing', async () => {
+                try {
+                    const { cache, env, other } = await setAside();
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    const sessions = env.sessions.length;
+                    env.adapter.destroy();
+                    await vi.advanceTimersByTimeAsync(1100); await settle();
+                    expect(env.sessions).toHaveLength(sessions);
+                    cache.close();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it('a license whose body never ends is given up after 30 s', async () => {
+                const env = setup(undefined, undefined, { keySystem: 'com.apple.fps' });
+                vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, arrayBuffer: () => new Promise<ArrayBuffer>(() => {}) })));
+                vi.stubGlobal('URL', Object.assign(RealURL, { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} }));
+                vi.useFakeTimers();
+                try {
+                    env.video.dispatch({ type: 'encrypted', initDataType: 'sinf', initData: sinf(0xa).slice().buffer } as unknown as Event);
+                    await settle();
+                    const session = env.sessions.at(-1)!;
+                    env.message(session); await settle();
+                    expect(session.close).not.toHaveBeenCalled();
+                    await vi.advanceTimersByTimeAsync(30_100); await settle();
+                    expect(session.close).toHaveBeenCalled();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
             it('a license request that never answers is given up after 30 s', async () => {
                 const env = setup(undefined, undefined, { keySystem: 'com.apple.fps' });
                 const fetchLicense = vi.fn((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
