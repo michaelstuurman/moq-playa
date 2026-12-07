@@ -4498,19 +4498,27 @@ describe('MseMediaSource DRM lifecycle', () => {
                 expect(env.sessions).toHaveLength(sessions);
                 // Another track still waits for its own license (its key was not
                 // licensed ahead): that explains a waitingforkey, the reused session stays.
-                await encrypted(sinf(0xe, 'mp4a'));
-                const other = env.sessions.at(-1)!;
-                expect(env.sessions).toHaveLength(sessions + 1);
-                env.video.dispatch({ type: 'waitingforkey' } as unknown as Event);
-                await settle();
-                expect(next.close).not.toHaveBeenCalled();
-                expect(env.sessions).toHaveLength(sessions + 1);
-                env.message(other); await settle();
-                other.setStatus(0xe, 'usable');
-                // The browser does not take that key (waitingforkey with no request open):
-                // the session is dropped and the content's own sinf requests a license.
-                env.video.dispatch({ type: 'waitingforkey' } as unknown as Event);
-                await settle();
+                vi.useFakeTimers();
+                try {
+                    await encrypted(sinf(0xe, 'mp4a'));
+                    const other = env.sessions.at(-1)!;
+                    expect(env.sessions).toHaveLength(sessions + 1);
+                    env.video.dispatch({ type: 'waitingforkey' } as unknown as Event);
+                    await settle();
+                    expect(next.close).not.toHaveBeenCalled();
+                    expect(env.sessions).toHaveLength(sessions + 1);
+                    // The other license arrives. The browser raises no second
+                    // waitingforkey while playback stays blocked: the playhead not
+                    // moving is what shows the key licensed ahead was not taken.
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    await settle();
+                    expect(next.close).not.toHaveBeenCalled();
+                    await vi.advanceTimersByTimeAsync(1100);
+                    await settle();
+                } finally {
+                    vi.useRealTimers();
+                }
                 expect(next.close).toHaveBeenCalled();
                 expect(env.sessions).toHaveLength(sessions + 2);
                 const fallback = env.sessions.at(-1)!;
@@ -4518,6 +4526,73 @@ describe('MseMediaSource DRM lifecycle', () => {
                 expect(new TextDecoder().decode(new Uint8Array(fallback.generateRequest.mock.calls[0]![1] as Uint8Array)))
                     .toBe(new TextDecoder().decode(sinf(0xb, 'avc3')));
                 cache.close();
+            });
+
+            it('a set-aside waitingforkey does nothing once playback resumes with the other license', async () => {
+                const cache = new DrmSessionCache();
+                const certificate = Uint8Array.of(9);
+                const drm = { licenseUrl: 'https://license.example.invalid/fps', keySystem: 'com.apple.fps', serverCertificate: certificate };
+                const env = setup(certificate, undefined, { keySystem: 'com.apple.fps', licenseUrl: drm.licenseUrl, sessionCache: cache });
+                vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(1) })));
+                vi.stubGlobal('URL', Object.assign(RealURL, { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} }));
+                const encrypted = async (data: Uint8Array) => {
+                    env.video.dispatch({ type: 'encrypted', initDataType: 'sinf', initData: data.slice().buffer } as unknown as Event);
+                    await settle();
+                };
+                await encrypted(sinf(0xa));
+                const current = env.sessions.at(-1)!;
+                env.message(current); await settle();
+                current.setStatus(0xa, 'usable');
+                const ahead = cache.prelicenseFairplay(drm, new Map([[hexKid(0xa), hexKid(0xb)]]));
+                await settle();
+                const next = env.sessions.at(-1)!;
+                env.message(next); await settle();
+                next.setStatus(0xb, 'usable');
+                await expect(ahead).resolves.toBe(1);
+                await encrypted(sinf(0xb, 'avc3'));
+                vi.useFakeTimers();
+                try {
+                    await encrypted(sinf(0xe, 'mp4a'));
+                    const other = env.sessions.at(-1)!;
+                    const sessions = env.sessions.length;
+                    env.video.dispatch({ type: 'waitingforkey' } as unknown as Event);
+                    await settle();
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    await settle();
+                    // Playback resumes: the playhead moves on before the check.
+                    (env.video as unknown as { _currentTime: number })._currentTime += 0.5;
+                    await vi.advanceTimersByTimeAsync(1100);
+                    await settle();
+                    expect(next.close).not.toHaveBeenCalled();
+                    expect(env.sessions).toHaveLength(sessions);
+                } finally {
+                    vi.useRealTimers();
+                }
+                cache.close();
+            });
+
+            it('a license request that never answers is given up after 30 s', async () => {
+                const env = setup(undefined, undefined, { keySystem: 'com.apple.fps' });
+                const fetchLicense = vi.fn((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+                    init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+                }));
+                vi.stubGlobal('fetch', fetchLicense);
+                vi.stubGlobal('URL', Object.assign(RealURL, { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} }));
+                vi.useFakeTimers();
+                try {
+                    env.video.dispatch({ type: 'encrypted', initDataType: 'sinf', initData: sinf(0xa).slice().buffer } as unknown as Event);
+                    await settle();
+                    const session = env.sessions.at(-1)!;
+                    env.message(session); await settle();
+                    expect(fetchLicense).toHaveBeenCalledTimes(1);
+                    expect(session.close).not.toHaveBeenCalled();
+                    await vi.advanceTimersByTimeAsync(30_100);
+                    await settle();
+                    expect(session.close).toHaveBeenCalled();
+                } finally {
+                    vi.useRealTimers();
+                }
             });
 
             it('a track\'s own session is still matched by bytes: video and audio sharing a key each request', async () => {

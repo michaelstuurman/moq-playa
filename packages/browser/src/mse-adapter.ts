@@ -2478,6 +2478,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.diag('destroy');
     this.sampleFrameQuality();
     this.destroyed = true;
+    if (this.deferredKeyFallbackTimer !== null) { clearTimeout(this.deferredKeyFallbackTimer); this.deferredKeyFallbackTimer = null; }
     this.breakVideoContinuity();
     this.updateFrameCallback();
     this.video.removeEventListener('playing', this.updateFrameCallback);
@@ -2629,32 +2630,72 @@ export class MseMediaSource implements MediaSourceLike {
   /** Sessions licensed ahead that were just reused for arriving content (see handleWaitingForKey). */
   private prelicensedReuses: Array<{ session: MediaKeySession; initDataType: string; initData: Uint8Array; at: number }> = [];
 
+  /** A waitingforkey that was set aside while another license request was open (see handleWaitingForKey). */
+  private deferredKeyFallback = false;
+  private deferredKeyFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Held sessions, other than those licensed ahead and reused, whose license has not arrived. */
+  private pendingKeySessions(): MediaKeySession[] {
+    const reused = new Set(this.prelicensedReuses.map((r) => r.session));
+    return [...this.keySessions.keys()].filter((session) => !reused.has(session) && session.keyStatuses.size === 0);
+  }
+
+  /** Drops the sessions licensed ahead that were just reused and requests a license from the content's own initialization. */
+  private dropUnusedPrelicensed(): void {
+    // The playhead reaches the new initialization a buffer length after the
+    // reuse, later still after a stall or in a background tab: a wide window.
+    const recent = this.prelicensedReuses.filter((r) => performance.now() - r.at < 60_000);
+    this.prelicensedReuses = [];
+    for (const r of recent) {
+      if (!this.keySessions.has(r.session)) continue;
+      this.logWarn('[DRM] key licensed ahead was not used (waitingforkey); requesting a license frma=%s', describeFrma(r.initData));
+      this.retireKeySession(r.session);
+      void this.handleEncrypted({ initDataType: r.initDataType, initData: r.initData.buffer.slice(
+        r.initData.byteOffset, r.initData.byteOffset + r.initData.byteLength) } as MediaEncryptedEvent);
+    }
+  }
+
+  /**
+   * A set-aside waitingforkey, once no license request is open any more: the
+   * browser raises waitingforkey only when playback becomes blocked, not again
+   * while it stays blocked, so nothing else would start the fallback. Playback
+   * gets a moment to resume with the license that just arrived; if the
+   * playhead has not moved by then, the key licensed ahead was the one missing.
+   */
+  private settleDeferredKeyFallback = (): void => {
+    if (!this.deferredKeyFallback || this.destroyed) return;
+    if (this.pendingKeySessions().length > 0) return;
+    this.deferredKeyFallback = false;
+    if (this.deferredKeyFallbackTimer !== null) clearTimeout(this.deferredKeyFallbackTimer);
+    const at = this.video.currentTime;
+    this.deferredKeyFallbackTimer = setTimeout(() => {
+      this.deferredKeyFallbackTimer = null;
+      if (this.destroyed || this.prelicensedReuses.length === 0) return;
+      if (this.video.paused || this.video.currentTime > at) return;
+      this.dropUnusedPrelicensed();
+    }, 1000);
+  };
+
   private handleWaitingForKey = (event: Event): void => {
     // The element waits for a key right after a key licensed ahead was
     // reused: the browser did not take that key for this content. Drop the
     // session and request a license from the content's own initialization.
     // Not while another track still waits for its own license (a late joiner
-    // whose other key was not licensed ahead): that request explains the wait,
-    // and the browser raises waitingforkey again if playback stays blocked
-    // once it is answered.
-    const reused = new Set(this.prelicensedReuses.map((r) => r.session));
-    let pending = false;
-    for (const session of this.keySessions.keys()) {
-      if (!reused.has(session) && session.keyStatuses.size === 0) pending = true;
-    }
-    if (event.type === 'waitingforkey' && reused.size > 0 && pending) {
-      this.logDebug('[DRM] waitingforkey while another license request is open: keeping the key licensed ahead');
-    } else if (event.type === 'waitingforkey' && this.prelicensedReuses.length > 0) {
-      // The playhead reaches the new initialization a buffer length after the
-      // reuse, later still after a stall or in a background tab: a wide window.
-      const recent = this.prelicensedReuses.filter((r) => performance.now() - r.at < 60_000);
-      this.prelicensedReuses = [];
-      for (const r of recent) {
-        if (!this.keySessions.has(r.session)) continue;
-        this.logWarn('[DRM] key licensed ahead was not used (waitingforkey); requesting a license frma=%s', describeFrma(r.initData));
-        this.retireKeySession(r.session);
-        void this.handleEncrypted({ initDataType: r.initDataType, initData: r.initData.buffer.slice(
-          r.initData.byteOffset, r.initData.byteOffset + r.initData.byteLength) } as MediaEncryptedEvent);
+    // whose other key was not licensed ahead): that request explains the wait.
+    // The event is then set aside and looked at again when that request is
+    // answered or its session ends (settleDeferredKeyFallback).
+    if (event.type === 'waitingforkey' && this.prelicensedReuses.length > 0) {
+      const pending = this.pendingKeySessions();
+      if (pending.length > 0) {
+        this.logDebug('[DRM] waitingforkey while another license request is open: keeping the key licensed ahead');
+        this.deferredKeyFallback = true;
+        for (const session of pending) {
+          session.addEventListener('keystatuseschange', this.settleDeferredKeyFallback);
+          void session.closed.then(() => queueMicrotask(this.settleDeferredKeyFallback));
+        }
+      } else {
+        this.deferredKeyFallback = false;
+        this.dropUnusedPrelicensed();
       }
     }
     // WebKit's prefixed webkitneedkey carries the track's initData too.
@@ -2748,11 +2789,22 @@ export class MseMediaSource implements MediaSourceLike {
       const url = isFairplay(this.drmConfig.keySystem)
         ? fairplayLicenseUrl(this.drmConfig.licenseUrl, state.initData)
         : this.drmConfig.licenseUrl;
-      const response = await fetch(url, {
-        method: 'POST',
-        body: event.message,
-        signal: state.abort.signal,
-      });
+      // A request that never answers would leave the session without a key
+      // for good (and a waitingforkey fallback waiting on it): give up after 30 s.
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; state.abort.abort(); }, 30_000);
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          body: event.message,
+          signal: state.abort.signal,
+        });
+      } catch (err) {
+        throw timedOut ? new Error('License request timed out after 30 s') : err;
+      } finally {
+        clearTimeout(timer);
+      }
       if (!live()) return;
       this.logDebug('[DRM] license POST: %d frma=%s', response.status, describeFrma(state.initData));
       if (!response.ok) {
@@ -2765,6 +2817,7 @@ export class MseMediaSource implements MediaSourceLike {
     } catch (err) {
       if (!live()) return;
       this.retireKeySession(session);
+      this.settleDeferredKeyFallback();
       this.reportDrmError('license', err);
     }
   };
