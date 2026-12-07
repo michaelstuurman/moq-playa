@@ -4661,6 +4661,46 @@ describe('MseMediaSource DRM lifecycle', () => {
                 }
             });
 
+            it('a set-aside waitingforkey is settled on play alone: a blocked element raises no playing', async () => {
+                try {
+                    const { cache, env, next, other } = await setAside();
+                    env.video.paused = true;
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    await vi.advanceTimersByTimeAsync(5000); await settle();
+                    expect(next.close).not.toHaveBeenCalled();
+                    // The viewer presses play; the key licensed ahead is still not taken.
+                    env.video.paused = false;
+                    env.video.dispatch({ type: 'play' } as unknown as Event);
+                    await vi.advanceTimersByTimeAsync(1100); await settle();
+                    expect(next.close).toHaveBeenCalled();
+                    cache.close();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
+            it('seeks every second do not outlast the fallback', async () => {
+                try {
+                    const { cache, env, next, other } = await setAside();
+                    env.message(other); await settle();
+                    other.setStatus(0xe, 'usable');
+                    for (let i = 0; i < 3; i++) {
+                        await vi.advanceTimersByTimeAsync(500);
+                        env.video.dispatch({ type: 'seeking' } as unknown as Event);
+                        await vi.advanceTimersByTimeAsync(500); await settle();
+                        expect(next.close).not.toHaveBeenCalled();
+                    }
+                    await vi.advanceTimersByTimeAsync(500);
+                    env.video.dispatch({ type: 'seeking' } as unknown as Event);
+                    await vi.advanceTimersByTimeAsync(600); await settle();
+                    expect(next.close).toHaveBeenCalled();
+                    cache.close();
+                } finally {
+                    vi.useRealTimers();
+                }
+            });
+
             it('a seek while the playhead is watched does not count as playback', async () => {
                 try {
                     const { cache, env, next, other } = await setAside();

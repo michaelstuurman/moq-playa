@@ -1196,6 +1196,9 @@ export class MseMediaSource implements MediaSourceLike {
       const elementState = state;
       this.video.addEventListener('encrypted', this.handleEncrypted);
       this.video.addEventListener('waitingforkey', this.handleWaitingForKey);
+      // 'play' too: an element waiting for a key is not playing, so play()
+      // after a pause raises 'play' but no 'playing' while it stays blocked.
+      this.video.addEventListener('play', this.settleDeferredKeyFallback);
       this.video.addEventListener('playing', this.settleDeferredKeyFallback);
       this.video.addEventListener('seeking', this.handleSeekingForKeyFallback);
       this.video.addEventListener('webkitneedkey', this.handleWaitingForKey);
@@ -2503,6 +2506,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.removeEventListener('error', this.handleVideoError);
     this.video.removeEventListener('encrypted', this.handleEncrypted);
     this.video.removeEventListener('waitingforkey', this.handleWaitingForKey);
+    this.video.removeEventListener('play', this.settleDeferredKeyFallback);
     this.video.removeEventListener('playing', this.settleDeferredKeyFallback);
     this.video.removeEventListener('seeking', this.handleSeekingForKeyFallback);
     this.video.removeEventListener('webkitneedkey', this.handleWaitingForKey);
@@ -2661,6 +2665,8 @@ export class MseMediaSource implements MediaSourceLike {
 
   /** A seek ran while the playhead was being watched (settleDeferredKeyFallback). */
   private deferredKeyFallbackSeeked = false;
+  /** Watches restarted by a seek since the event was set aside; bounded, so repeated seeks cannot outlast the fallback. */
+  private deferredKeyFallbackRestarts = 0;
   private handleSeekingForKeyFallback = (): void => {
     if (this.deferredKeyFallbackTimer !== null) this.deferredKeyFallbackSeeked = true;
   };
@@ -2670,7 +2676,7 @@ export class MseMediaSource implements MediaSourceLike {
    * waitingforkey only when playback becomes blocked, not again while it stays
    * blocked, so nothing else would start the fallback. Called whenever a held
    * session gets key statuses or leaves (holdKeySession, retireKeySession, a
-   * revocation) and when playback starts. Once no license request is open,
+   * revocation) and on play and playing. Once no license request is open,
    * playback gets a second to resume with the license that just arrived; if
    * the playhead stands still, the key licensed ahead was the one missing.
    * Paused, or with a request open again, the event stays set aside.
@@ -2692,8 +2698,16 @@ export class MseMediaSource implements MediaSourceLike {
       if (this.pendingKeySessions().length > 0 || this.video.paused) return;
       // A seek (the user's, or a stall recovery step) moves the playhead
       // without playback: watch for another second.
-      if (this.deferredKeyFallbackSeeked || this.video.seeking) {
+      // A stall recovery or live-edge step may seek every second: after a few
+      // restarts the standing playhead is taken as blocked all the same.
+      if ((this.deferredKeyFallbackSeeked || this.video.seeking) && this.deferredKeyFallbackRestarts < 3) {
+        this.deferredKeyFallbackRestarts++;
         this.settleDeferredKeyFallback();
+        return;
+      }
+      if (this.deferredKeyFallbackSeeked || this.video.seeking) {
+        this.deferredKeyFallback = false;
+        this.dropUnusedPrelicensed();
         return;
       }
       this.deferredKeyFallback = false;
@@ -2714,6 +2728,7 @@ export class MseMediaSource implements MediaSourceLike {
       const pending = this.pendingKeySessions();
       if (pending.length > 0) {
         this.logDebug('[DRM] waitingforkey while another license request is open: keeping the key licensed ahead');
+        if (!this.deferredKeyFallback) this.deferredKeyFallbackRestarts = 0;
         this.deferredKeyFallback = true;
       } else {
         this.deferredKeyFallback = false;
