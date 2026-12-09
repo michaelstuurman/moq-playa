@@ -15316,14 +15316,6 @@ export class MoqtPlayer {
     }
   }
 
-  /**
-   * Subscribe an auxiliary track (mediatimeline / init / eventtimeline) with
-   * PRE-SEND ownership: pending subscription registration happens inside `onRequestId`
-   * (post-allocation, pre-emission), so a zero-latency SUBSCRIBE_OK can never
-   * beat it (§9.10 alias remap included). Adapters that don't invoke the
-   * callback fall back to post-await registration; a send failure AFTER
-   * registration rolls the ownership back before the error propagates.
-   */
   /** Whether a catalog track depends on one of the selected media tracks. */
   private dependsOnSelected(catalog: CatalogState, selected: ReadonlyArray<CatalogTrack | undefined>): (track: CatalogTrack) => boolean {
     const selectedIdentities = new Set(selected
@@ -15381,6 +15373,14 @@ export class MoqtPlayer {
     }
   }
 
+  /**
+   * Subscribe an auxiliary track (mediatimeline / init / eventtimeline) with
+   * PRE-SEND ownership: pending subscription registration happens inside `onRequestId`
+   * (post-allocation, pre-emission), so a zero-latency SUBSCRIBE_OK can never
+   * beat it (§9.10 alias remap included). Adapters that don't invoke the
+   * callback fall back to post-await registration; a send failure AFTER
+   * registration rolls the ownership back before the error propagates.
+   */
   private async subscribeAuxTrackOwned(
     nsBytes: Uint8Array[],
     nameBytes: Uint8Array,
