@@ -46,6 +46,7 @@ import { renderTrackMenus, playbackOwnerIsCurrent, selectionMenus, updateSelecti
     type PresentationChoice } from './selection-controls.js';
 import { TeardownBarrier, ViewRetuner, parseVideoAltGroup, waitForOutput } from './view-selection.js';
 import { embedClasses, pagelogMessage } from './embed.js';
+import { OpenSessions } from './open-sessions.js';
 import { onlyRelayChanged, readMsfLink, relayForLog, type PlayerMsfLink } from './msf-link.js';
 import { afterDelay, announcedChanges, announcedKeys, prelicenseDelay } from './key-rotation.js';
 
@@ -63,6 +64,10 @@ if (document.body.classList.contains('embed') && window.parent !== window) {
         if (show !== undefined) document.body.classList.toggle('pagelog', show);
     });
 }
+
+// Every WebTransport session of this page, to close them on the way out; see
+// open-sessions.ts and the pagehide listener below.
+const openSessions = new OpenSessions();
 
 /** Read a catalog config from the `catalog` URL param (base64-encoded JSON). */
 function readCatalogParam(): { tracks: any[] } | undefined {
@@ -110,8 +115,17 @@ window.addEventListener('hashchange', (event) => {
     }
     const oldMsf = /^#msf:/i.test(oldHash) ? oldHash : '';
     const newMsf = /^#msf:/i.test(newHash) ? newHash : '';
-    if (oldMsf !== newMsf) window.location.reload();
+    if (oldMsf !== newMsf) {
+        // The sessions of the link that is left are closed here: a reload
+        // leaves them to the browser, which may keep them (open-sessions.ts).
+        openSessions.closeAll('another link');
+        window.location.reload();
+    }
 });
+// Leaving the page (closed, loaded again, or replaced in a frame) closes its
+// sessions too. A page that is shown again from the back-forward cache finds
+// its session closed and reconnects like after any lost connection.
+window.addEventListener('pagehide', () => { openSessions.closeAll('page left'); });
 
 const namespaceArg: string | readonly string[] = msfLink?.namespace ?? queryNamespaceArg;
 
@@ -1277,7 +1291,7 @@ async function prefetchCatalogViaFetch(relayUrl: string, signal: AbortSignal): P
     catalog: { tracks: any[] };
 }> {
     log('FETCH-catalog mode: pre-fetching catalog (no SUBSCRIBE)...');
-    const transport = await createWebTransport({ signal, ...(certHash ? { certHash } : {}), ...(draftVersion ? { draftVersion } : {}) })(relayUrl);
+    const transport = await openSessions.tracking(createWebTransport({ signal, ...(certHash ? { certHash } : {}), ...(draftVersion ? { draftVersion } : {}) }))(relayUrl);
     if (signal.aborted) {
         transport.close();
         signal.throwIfAborted();
@@ -1534,8 +1548,8 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
         // stream's audio codec (Opus in MP4 on Safari's MSE).
         ...(params.get('audio') === 'off' ? { disableAudio: true } : {}),
         ...(locmafDecoding !== 'mse' ? { locmafDecoding } : {}),
-        createTransport: createWebTransport({ signal: transportAbort.signal,
-            ...(certHash ? { certHash } : {}), ...(draftVersion ? { draftVersion } : {}) }),
+        createTransport: openSessions.tracking(createWebTransport({ signal: transportAbort.signal,
+            ...(certHash ? { certHash } : {}), ...(draftVersion ? { draftVersion } : {}) })),
         createConnection: () => {
             // The player's own connection (load, GOAWAY migration) is the live one.
             const connection = new MoqtConnection(draftVersion);

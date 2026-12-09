@@ -6,6 +6,7 @@ import { TeardownBarrier, parseVideoAltGroup, waitForOutput } from './view-selec
 import { buildCatalogSelection, type SelectionConfig, type PlayerEventMap, type MediaSelectionSnapshot } from '@openmoq/player';
 import { playbackOwnerIsCurrent, selectionMenus } from './selection-controls.js';
 import { createWebTransport } from '@openmoq/browser';
+import { OpenSessions } from './open-sessions.js';
 
 // Run the demo's actual lifecycle with DOM and network boundaries replaced.
 const source = ts.createSourceFile('main.ts', readFileSync(new URL('./main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
@@ -35,6 +36,7 @@ function fixture(fetchCatalog = false) {
     namespaceArg: 'live', msfLink: undefined, msfRefusal: undefined, fragmentRelayUrl: undefined, startLiveEdgeController: () => {}, startRotation: () => {}, stopRotation: () => {}, countReception: () => ({ bytes: 0, streams: 0 }), authority: undefined, warmStart: false, catalogFromUrl: undefined, catalogBootstrap: undefined,
     certHash: undefined, draftVersion: undefined, CanvasRenderer: class { stop() {} start() {} },
     canvas: { style: {} }, renderer: null, startupSummaryEnabled: false, trace: null,
+    openSessions: new OpenSessions(),
     createWebTransport: ({ signal }: { signal: AbortSignal }) => async () => {
       if (!holdReady) return {};
       return new Promise((_resolve, reject) => {

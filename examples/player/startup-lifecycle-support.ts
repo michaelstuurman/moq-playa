@@ -5,6 +5,7 @@ import { vi } from 'vitest';
 import { buildCatalogSelection, PlayerErrorCode, usesMsePath } from '@openmoq/player';
 import type { PlayerError, MediaSelectionSnapshot } from '@openmoq/player';
 import { onlyRelayChanged, readMsfLink, relayForLog } from './msf-link.js';
+import { OpenSessions } from './open-sessions.js';
 import { TeardownBarrier, parseVideoAltGroup, waitForOutput } from './view-selection.js';
 import { playbackOwnerIsCurrent, selectionMenus } from './selection-controls.js';
 
@@ -80,9 +81,11 @@ export async function flush() {
 }
 
 export function fixture(configure?: (p: FakePlayer, index: number) => void, page?: { hash: string; search: string }) {
-  const playerOptions: Array<{ namespace: string | readonly string[]; catalogTrackName?: string; url?: string }> = [];
+  const playerOptions: Array<{ namespace: string | readonly string[]; catalogTrackName?: string; url?: string; createTransport?: (url: string) => Promise<unknown> }> = [];
   const hashListeners: Array<(event: { oldURL: string; newURL: string }) => void> = [];
   const reload = vi.fn();
+  const pagehideListeners: Array<() => void> = [];
+  const openSessions = new OpenSessions();
   const instances: FakePlayer[] = [], renderers: Array<{
     start: ReturnType<typeof vi.fn>;
     stop: ReturnType<typeof vi.fn>;
@@ -174,12 +177,14 @@ export function fixture(configure?: (p: FakePlayer, index: number) => void, page
       location: { hash: page?.hash ?? '', search: page?.search ?? '', reload },
       addEventListener(type: string, listener: (event: { oldURL: string; newURL: string }) => void) {
         if (type === 'hashchange') hashListeners.push(listener);
+        if (type === 'pagehide') pagehideListeners.push(listener as unknown as () => void);
       },
     },
     URL,
     readMsfLink,
     onlyRelayChanged,
     relayForLog,
+    openSessions,
     fragmentRelayUrl: undefined,
     queryNamespaceArg: 'query-fallback',
     isPlaying: false,
@@ -210,6 +215,8 @@ export function fixture(configure?: (p: FakePlayer, index: number) => void, page
     context,
     playerOptions,
     hashListeners,
+    pagehideListeners,
+    openSessions,
     reload,
     instances,
     renderers,

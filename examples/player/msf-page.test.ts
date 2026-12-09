@@ -157,3 +157,47 @@ it('hands a token renewed during startup to the player that was being made', asy
     await f.close();
   }
 });
+
+it('closes its sessions when the page is left', async () => {
+  const f = fixture(undefined, { hash: '#msf:live--catalog', search: '' });
+  try {
+    expect(f.pagehideListeners).toHaveLength(1);
+    const session = f.openSessions.track({ close: vi.fn() });
+    for (const listener of f.pagehideListeners) listener();
+    expect(session.close).toHaveBeenCalledWith({ closeCode: 0, reason: 'page left' });
+    expect(f.openSessions.size).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+it('closes its sessions before it loads again for another link, and not for a renewed relay token', async () => {
+  const f = fixture(undefined, { hash: relayHash('ONE'), search: '' });
+  try {
+    const session = f.openSessions.track({ close: vi.fn(() => { expect(f.reload).not.toHaveBeenCalled(); }) });
+    for (const listener of f.hashListeners) {
+      listener({ oldURL: `https://player.test/${relayHash('ONE')}`, newURL: `https://player.test/${relayHash('TWO')}` });
+    }
+    expect(session.close).not.toHaveBeenCalled();
+    expect(f.reload).not.toHaveBeenCalled();
+    for (const listener of f.hashListeners) {
+      listener({ oldURL: `https://player.test/${relayHash('TWO')}`, newURL: 'https://player.test/#msf:other--catalog' });
+    }
+    expect(session.close).toHaveBeenCalledWith({ closeCode: 0, reason: 'another link' });
+    expect(f.reload).toHaveBeenCalledTimes(1);
+  } finally {
+    await f.close();
+  }
+});
+
+it('tracks the transport the player dials with', async () => {
+  const f = fixture(undefined, { hash: '#msf:live--catalog', search: '' });
+  try {
+    await f.context.startPlayback();
+    const created = await f.playerOptions[0]!.createTransport!('https://relay.test/');
+    expect(f.openSessions.size).toBe(1);
+    expect(created).toBeDefined();
+  } finally {
+    await f.close();
+  }
+});

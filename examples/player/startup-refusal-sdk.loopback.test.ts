@@ -8,6 +8,7 @@ import { MoqtConnection } from '@openmoq/webtransport';
 import { createLoopback, flush } from '../../packages/webtransport/src/testkit/loopback.js';
 import { TeardownBarrier, parseVideoAltGroup, waitForOutput } from './view-selection.js';
 import { playbackOwnerIsCurrent, selectionMenus } from './selection-controls.js';
+import { OpenSessions } from './open-sessions.js';
 const body = readFileSync(new URL('./main.ts', import.meta.url), 'utf8');
 const source = ts.createSourceFile('main.ts', body, ts.ScriptTarget.Latest, true);
 const names = new Set([
@@ -130,6 +131,7 @@ function fixture(acceptWatch = false) {
     renderer: null,
     startupSummaryEnabled: false,
     trace: null,
+    openSessions: new OpenSessions(),
     createWebTransport: () => async () => ({}),
     MoqtConnection,
     MoqtPlayer: ExamplePlayer,
