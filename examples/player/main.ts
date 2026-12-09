@@ -419,6 +419,15 @@ function startLiveEdgeController(): void {
     readout.style.cssText = 'position:absolute;top:8px;left:8px;z-index:5;padding:3px 7px;border-radius:4px;'
         + 'background:rgba(0,0,0,.6);color:#fff;font:12px/1.4 ui-monospace,Menlo,monospace;pointer-events:none';
     if (params.get('stats') === '1') playerWrap.appendChild(readout);
+    // Which video track plays: its codec family, picture height and bitrate.
+    const playingTrack = (stats: any): string => {
+        const codec = typeof stats?.currentVideoCodec === 'string' ? stats.currentVideoCodec.split('.')[0] : undefined;
+        const height = stats?.currentResolution?.height;
+        if (!codec && !height) return '';
+        const rate = typeof stats?.currentBitrate === 'number' && stats.currentBitrate > 0
+            ? ` ${(stats.currentBitrate / 1e6).toFixed(1)} Mbit/s` : '';
+        return ` · ${[codec, height ? `${height}p` : undefined].filter(Boolean).join(' ')}${rate}`;
+    };
     let watched: HTMLVideoElement | null = null;
     let playing = false;
     const onWaiting = (): void => {
@@ -465,7 +474,8 @@ function startLiveEdgeController(): void {
             + (typeof shown === 'number' ? ` · delay ${Math.round(shown)} ms`
                 : typeof estimate === 'number' ? ` · delay ~${Math.round(estimate)} ms` : '')
             + ` · ${v.playbackRate.toFixed(2)}x · jumps ${state.jumps}`
-            + (typeof stats?.stallCount === 'number' ? ` · stalls ${stats.stallCount}` : '');
+            + (typeof stats?.stallCount === 'number' ? ` · stalls ${stats.stallCount}` : '')
+            + playingTrack(stats);
     }, 50);
 }
 /**
@@ -1523,8 +1533,14 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     const resHeight = resParam ? parseInt(resParam, 10) : 0;
     const videoConstraints = resHeight > 0
         ? { maxHeight: resHeight } : undefined;
+    // ?start=best starts on the largest picture this browser can play (then
+    // the preferred codec, then the highest bitrate) instead of the middle of
+    // the ladder; ?start=lowest on the lowest bitrate.
+    const startParam = params.get('start');
+    const startLevel = startParam === 'best' || startParam === 'lowest' ? startParam : undefined;
 
     const p = new MoqtPlayer({
+        ...(startLevel ? { startLevel } : {}),
         publisherWaitMs: 20_000,
         url: relayUrl,
         namespace: namespaceArg,

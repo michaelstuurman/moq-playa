@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { QualityController } from './quality-controller.js';
+import { QualityController, bestForStart } from './quality-controller.js';
 import type { CatalogTrack, CatalogState } from '@openmoq/msf';
 import type { ClockSource } from '@openmoq/playback';
 
@@ -383,5 +383,44 @@ describe('QualityController', () => {
     // Second switch immediately — blocked by cooldown (already at lowest anyway)
     const second = qc.reduceVideoQuality();
     expect(second).toBeNull();
+  });
+});
+
+describe("startLevel 'best'", () => {
+  const base = createTestCatalog().tracks[0]!;
+  const track = (name: string, codec: string, height: number, bitrate: number): CatalogTrack =>
+    ({ ...base, name, codec, height, width: Math.round(height * 16 / 9), bitrate });
+  const av1 = track('video-main', 'av01.0.09M.10', 1080, 3_000_000);
+  const h264 = track('video-low', 'avc3.640020', 720, 1_500_000);
+
+  it('takes the largest picture before the bitrate', () => {
+    const small = track('small-heavy', 'avc3.640020', 720, 9_000_000);
+    expect(bestForStart([small, av1], () => true)).toBe(av1);
+  });
+
+  it('takes the preferred codec at the same picture size, whatever the bitrate', () => {
+    const avc = track('avc-1080', 'avc1.640028', 1080, 6_000_000);
+    const hevc = track('hevc-1080', 'hvc1.1.6.L120.B0', 1080, 4_000_000);
+    expect(bestForStart([avc, hevc, av1], () => true)).toBe(av1);
+    expect(bestForStart([avc, hevc], () => true)).toBe(hevc);
+  });
+
+  it('takes the highest bitrate at the same picture size and codec', () => {
+    const more = track('av1-more', 'av01.0.09M.10', 1080, 5_000_000);
+    expect(bestForStart([av1, more], () => true)).toBe(more);
+  });
+
+  it('leaves out what the browser cannot play, and keeps all when it can play none', () => {
+    expect(bestForStart([av1, h264], t => t !== av1)).toBe(h264);
+    expect(bestForStart([av1, h264], () => false)).toBe(av1);
+    expect(bestForStart([], () => true)).toBeUndefined();
+  });
+
+  it('starts the controller on that member, where auto takes the middle', () => {
+    const config = { autoQuality: true, qualitySwitchCooldownMs: 5_000, clock: new MockClock() };
+    const best = new QualityController({ ...config, startLevel: 'best' });
+    expect(best.selectEligibleMembers({ videoLadder: best.eligibleLadder([h264, av1]), audioCandidates: [] }).video).toBe(av1);
+    const auto = new QualityController({ ...config, startLevel: 'auto' });
+    expect(auto.selectEligibleMembers({ videoLadder: auto.eligibleLadder([h264, av1]), audioCandidates: [] }).video).toBe(h264);
   });
 });

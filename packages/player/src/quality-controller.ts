@@ -25,12 +25,55 @@ export function setQualityCatalog(controller: QualityController, catalog: Catalo
   else restrictedSpacing.delete(controller);
 }
 
+/**
+ * How much a codec family is preferred at the same picture size: the one
+ * that needs the fewest bits for the same picture first.
+ */
+const CODEC_RANK: Readonly<Record<string, number>> = {
+  av01: 4, hvc1: 3, hev1: 3, vp09: 2, avc1: 1, avc3: 1,
+};
+
+/** Whether this browser's MediaSource can take a CMAF video track's codec. */
+function browserCanPlay(track: CatalogTrack): boolean {
+  const { packaging, codec } = track as { packaging?: string; codec?: string };
+  if (packaging !== 'cmaf' || !codec) return true;
+  // iOS Safari exposes only ManagedMediaSource, with the same static check.
+  const g = globalThis as {
+    MediaSource?: { isTypeSupported?: (type: string) => boolean };
+    ManagedMediaSource?: { isTypeSupported?: (type: string) => boolean };
+  };
+  const MS = typeof g.MediaSource?.isTypeSupported === 'function' ? g.MediaSource : g.ManagedMediaSource;
+  if (typeof MS?.isTypeSupported !== 'function') return true;
+  return MS.isTypeSupported(`video/mp4; codecs="${codec}"`);
+}
+
+/**
+ * The member to start on for `startLevel: 'best'`: the largest picture, then
+ * the preferred codec, then the highest bitrate, among the members this
+ * browser can play (all of them when it can play none, so the failure is the
+ * usual one and not a silent choice). Undefined only for an empty ladder.
+ *
+ * Automatic switching stays within the codec family of the member chosen
+ * here, as for every other start level: starting on AV1 means no automatic
+ * step down to an H.264 member.
+ */
+export function bestForStart(
+  tracks: readonly CatalogTrack[],
+  canPlay: (track: CatalogTrack) => boolean = browserCanPlay,
+): CatalogTrack | undefined {
+  const playable = tracks.filter(canPlay);
+  const rank = (t: CatalogTrack): number => CODEC_RANK[t.codec?.split('.')[0] ?? ''] ?? 0;
+  // Stable: members equal in all three keep the order they came in.
+  return [...(playable.length > 0 ? playable : tracks)].sort((a, b) =>
+    ((b.height ?? 0) - (a.height ?? 0)) || (rank(b) - rank(a)) || ((b.bitrate ?? 0) - (a.bitrate ?? 0)))[0];
+}
+
 /** Configuration for the quality controller. */
 export interface QualityControllerConfig {
   /** Enable automatic quality selection. Default: true. */
   readonly autoQuality: boolean;
   /** Initial quality level. Default: 'auto'. */
-  readonly startLevel: number | 'lowest' | 'auto';
+  readonly startLevel: number | 'lowest' | 'auto' | 'best';
   /** Maximum resolution cap. */
   readonly capLevelToResolution?: { readonly width: number; readonly height: number };
   /** Minimum time between quality switches. Default: 5000. */
@@ -59,7 +102,7 @@ export interface SelectedTracks {
  */
 export class QualityController {
   private autoQuality: boolean;
-  private readonly startLevel: number | 'lowest' | 'auto';
+  private readonly startLevel: number | 'lowest' | 'auto' | 'best';
   private readonly capLevelToResolution: { readonly width: number; readonly height: number } | undefined;
   private readonly qualitySwitchCooldownMs: number;
   private readonly clock: ClockSource;
@@ -202,6 +245,8 @@ export class QualityController {
       video = pin;
     } else if (this.startLevel === 'lowest') {
       video = alts[alts.length - 1];
+    } else if (this.startLevel === 'best' && !videoConstraints) {
+      video = bestForStart(alts);
     } else if (typeof this.startLevel === 'number') {
       // Clamp to valid range
       const idx = Math.min(this.startLevel, alts.length - 1);

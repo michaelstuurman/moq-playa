@@ -407,11 +407,15 @@ export interface QualityConfig {
 
   /**
    * Initial quality level selection.
-   * - `'auto'`: highest quality matching constraints (default)
+   * - `'auto'`: the highest quality matching `videoConstraints`, else the
+   *   middle of the alternatives sorted by bitrate (default)
    * - `'lowest'`: start at lowest bitrate (conservative)
+   * - `'best'`: the largest picture, then the preferred codec (AV1, HEVC,
+   *   VP9, H.264), then the highest bitrate, among the alternatives this
+   *   browser can play. With `videoConstraints` it is `'auto'`.
    * - number: index into sorted alternatives (0 = highest bitrate)
    */
-  readonly startLevel?: number | 'lowest' | 'auto';
+  readonly startLevel?: number | 'lowest' | 'auto' | 'best';
 
   /**
    * Cap video quality to a maximum resolution.
@@ -1114,10 +1118,10 @@ export function validateConfig(config: MoqtPlayerConfig): void {
   if (config.startLevel !== undefined) {
     if (typeof config.startLevel === 'number') {
       if (config.startLevel < 0 || !Number.isInteger(config.startLevel)) {
-        throw new RangeError(`startLevel must be >= 0 (integer), 'lowest', or 'auto', got ${config.startLevel}`);
+        throw new RangeError(`startLevel must be >= 0 (integer), 'lowest', 'auto', or 'best', got ${config.startLevel}`);
       }
-    } else if (config.startLevel !== 'lowest' && config.startLevel !== 'auto') {
-      throw new RangeError(`startLevel must be >= 0 (integer), 'lowest', or 'auto', got '${config.startLevel}'`);
+    } else if (config.startLevel !== 'lowest' && config.startLevel !== 'auto' && config.startLevel !== 'best') {
+      throw new RangeError(`startLevel must be >= 0 (integer), 'lowest', 'auto', or 'best', got '${config.startLevel}'`);
     }
   }
 
