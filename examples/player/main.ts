@@ -45,6 +45,7 @@ import type { CatalogTrack } from '@openmoq/msf';
 import { renderTrackMenus, playbackOwnerIsCurrent, selectionMenus, updateSelectionLink,
     type PresentationChoice } from './selection-controls.js';
 import { TeardownBarrier, ViewRetuner, parseVideoAltGroup, waitForOutput } from './view-selection.js';
+import { embedClasses } from './embed.js';
 import { onlyRelayChanged, readMsfLink, relayForLog, type PlayerMsfLink } from './msf-link.js';
 import { afterDelay, announcedChanges, announcedKeys, prelicenseDelay } from './key-rotation.js';
 
@@ -54,6 +55,8 @@ import { afterDelay, announcedChanges, announcedKeys, prelicenseDelay } from './
 declare const __PLAYA_BUILD__: string;
 
 const params = new URLSearchParams(window.location.search);
+// In a frame: only the picture, see embed.ts.
+document.body.classList.add(...embedClasses(window.location.search));
 
 /** Read a catalog config from the `catalog` URL param (base64-encoded JSON). */
 function readCatalogParam(): { tracks: any[] } | undefined {

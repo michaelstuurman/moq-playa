@@ -46,6 +46,13 @@
 
     .page { max-width: 1200px; margin: 0 auto; padding: 24px; }
 
+    /* ─── In another page's frame (?embed=1, see embed.ts) ─── */
+    body.embed .header { display: none; }
+    body.embed .page { max-width: none; padding: 0; }
+    body.embed .player-wrap { border-radius: 0; }
+    body.embed:not(.pagelog) #log { display: none; }
+    body.embed:not(.pagelog) .player-wrap { aspect-ratio: auto; height: 100vh; }
+
     /* ─── Player container ───────────────────────── */
     .player-wrap {
       position: relative;
