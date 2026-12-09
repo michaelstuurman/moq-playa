@@ -6627,6 +6627,29 @@ export class MoqtPlayer {
     // not yield a usable session (session_closed/error was already surfaced), so
     // do NOT report a successful migration.
     if (txn.terminated || this._destroyed || this.isTerminalState()) throw new Error('Migration session closed during handoff');
+    // Not awaited: the handover is done, and its caller must not wait for an
+    // auxiliary track's SUBSCRIBE_OK.
+    void this.resubscribeMediaTimeline(newConnection);
+  }
+
+  /**
+   * The media timeline on the session a handover just adopted. Auxiliary: the
+   * handover is complete without it, so a refusal or a session that moved on
+   * meanwhile is logged and never fails the handover.
+   */
+  private async resubscribeMediaTimeline(connection: MoqtConnection): Promise<void> {
+    const catalog = this._catalogState;
+    if (!catalog || this.connection !== connection || !this.subscriptionManager) return;
+    // The retired session's authority may outlive its close by a moment; the
+    // new subscription replaces it either way.
+    if (this.timelineSource?.connection === connection) return;
+    try {
+      await this.subscribeMediaTimeline(catalog, [this.subscribedTrack('video'), this.subscribedTrack('audio')],
+        buildSubscribeOptions(this.config));
+    } catch (err) {
+      this.log.warn('Media timeline was not subscribed on the replacement session: %s',
+        err instanceof Error ? err.message : String(err));
+    }
   }
 
   /**
@@ -15199,44 +15222,8 @@ export class MoqtPlayer {
     if (!live()) return;
 
     // ── Auto-subscribe to mediatimeline track (§7.2) ──────────────
-    // §7: A mediatimeline track provides PTS→location mapping for seek.
-    // §7.2: MUST have depends, mimeType "application/json".
-    const selectedIdentities = new Set([selected.video, selected.audio]
-      .filter((track): track is CatalogTrack => track !== undefined).map(track => this.initKey(track)));
-    const dependsOnSelected = (track: CatalogTrack): boolean => this.catalogTrackAllowed(track, catalog) && (catalog.msfDraft === 'draft-02'
-      ? resolveTrackDependencies(track, catalog.tracks, catalog).some(t => selectedIdentities.has(this.initKey(t)))
-      : track.depends?.some(name => selectedIdentities.has(this.initKey(track, name as string))) === true);
-    const timelineTrack = catalog.tracks.find(
-      (t: CatalogTrack) => t.packaging === 'mediatimeline' && dependsOnSelected(t),
-    );
-    if (timelineTrack && this.connection && this.subscriptionManager) {
-      this.timelinePayloadFailure = null;
-      this.timelineState = createTimelineState(timelineTrack, catalog, namespaceFields(this.config.namespace));
-      this.timelineSource = null;
-      const timelineConnection = this.connection;
-      const timelineWireFormat = this.catalogSlots.catalogManager?.wireFormat ?? (catalog.msfDraft === 'draft-02' ? 'msf-02' : null);
-      let registration: NonNullable<MoqtPlayer['timelineSource']> | null = null;
-
-      const nsBytes = trackNamespaceFields(timelineTrack, this.config.namespace).map(field => this.enc.encode(field));
-      const nameBytes = this.enc.encode(timelineTrack.name);
-      // §9.10 + pre-send ownership: registration (incl. pendingMediaSubs for
-      // the SUBSCRIBE_OK alias remap) happens inside onRequestId.
-      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, subscribeOptions, {
-        trackName: timelineTrack.name, mediaType: 'mediatimeline', packaging: 'mediatimeline',
-      }, (id) => {
-        const issued = this.activeSubscriptions.get(id);
-        if (issued?.namespace === undefined) throw new Error('Timeline request has no issued namespace');
-        this.timelineRequestId = id;
-        registration = { connection: timelineConnection, trackName: issued.trackName, namespace: [...issued.namespace],
-          wireFormat: timelineWireFormat };
-        this.timelineSource = registration;
-      }, (id) => {
-        if (this.timelineRequestId === id && this.timelineSource === registration) {
-          this.timelineRequestId = null; this.timelineSource = null;
-        }
-      });
-      this.log.info('Subscribe mediatimeline "%s" requestId=%s', timelineTrack.name, reqIdBigInt);
-    }
+    await this.subscribeMediaTimeline(catalog, [selected.video, selected.audio], subscribeOptions);
+    const dependsOnSelected = this.dependsOnSelected(catalog, [selected.video, selected.audio]);
 
     // ── Auto-subscribe to init tracks (CMSF §3.1) ──────────────
     // Init tracks deliver ftyp+moov initialization segments for CMAF-packaged media.
@@ -15337,6 +15324,63 @@ export class MoqtPlayer {
    * callback fall back to post-await registration; a send failure AFTER
    * registration rolls the ownership back before the error propagates.
    */
+  /** Whether a catalog track depends on one of the selected media tracks. */
+  private dependsOnSelected(catalog: CatalogState, selected: ReadonlyArray<CatalogTrack | undefined>): (track: CatalogTrack) => boolean {
+    const selectedIdentities = new Set(selected
+      .filter((track): track is CatalogTrack => track !== undefined).map(track => this.initKey(track)));
+    return (track: CatalogTrack): boolean => this.catalogTrackAllowed(track, catalog) && (catalog.msfDraft === 'draft-02'
+      ? resolveTrackDependencies(track, catalog.tracks, catalog).some(t => selectedIdentities.has(this.initKey(t)))
+      : track.depends?.some(name => selectedIdentities.has(this.initKey(track, name as string))) === true);
+  }
+
+  /**
+   * Subscribe the media timeline that depends on the selected tracks, on the
+   * current connection, and make it the timeline authority.
+   *
+   * Called at startup and again after a session handover: the handover
+   * carries the media tracks to the replacement, and the timeline's
+   * subscription and authority belong to the connection they were made on.
+   * Without this second call a moved session never dates another object
+   * (no encode or presentation observation, no timeline for a seek).
+   */
+  private async subscribeMediaTimeline(catalog: CatalogState, selected: ReadonlyArray<CatalogTrack | undefined>,
+    subscribeOptions: unknown): Promise<void> {
+    // §7: A mediatimeline track provides PTS→location mapping for seek.
+    // §7.2: MUST have depends, mimeType "application/json".
+    const dependsOnSelected = this.dependsOnSelected(catalog, selected);
+    const timelineTrack = catalog.tracks.find(
+      (t: CatalogTrack) => t.packaging === 'mediatimeline' && dependsOnSelected(t),
+    );
+    if (timelineTrack && this.connection && this.subscriptionManager) {
+      this.timelinePayloadFailure = null;
+      this.timelineState = createTimelineState(timelineTrack, catalog, namespaceFields(this.config.namespace));
+      this.timelineSource = null;
+      const timelineConnection = this.connection;
+      const timelineWireFormat = this.catalogSlots.catalogManager?.wireFormat ?? (catalog.msfDraft === 'draft-02' ? 'msf-02' : null);
+      let registration: NonNullable<MoqtPlayer['timelineSource']> | null = null;
+
+      const nsBytes = trackNamespaceFields(timelineTrack, this.config.namespace).map(field => this.enc.encode(field));
+      const nameBytes = this.enc.encode(timelineTrack.name);
+      // §9.10 + pre-send ownership: registration (incl. pendingMediaSubs for
+      // the SUBSCRIBE_OK alias remap) happens inside onRequestId.
+      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, subscribeOptions, {
+        trackName: timelineTrack.name, mediaType: 'mediatimeline', packaging: 'mediatimeline',
+      }, (id) => {
+        const issued = this.activeSubscriptions.get(id);
+        if (issued?.namespace === undefined) throw new Error('Timeline request has no issued namespace');
+        this.timelineRequestId = id;
+        registration = { connection: timelineConnection, trackName: issued.trackName, namespace: [...issued.namespace],
+          wireFormat: timelineWireFormat };
+        this.timelineSource = registration;
+      }, (id) => {
+        if (this.timelineRequestId === id && this.timelineSource === registration) {
+          this.timelineRequestId = null; this.timelineSource = null;
+        }
+      });
+      this.log.info('Subscribe mediatimeline "%s" requestId=%s', timelineTrack.name, reqIdBigInt);
+    }
+  }
+
   private async subscribeAuxTrackOwned(
     nsBytes: Uint8Array[],
     nameBytes: Uint8Array,
