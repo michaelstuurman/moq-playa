@@ -43,6 +43,9 @@ describe('MoqtPlayer.setUrl', () => {
     'https://relay.example/other?jwt=SECOND',
     'http://relay.example/moq?jwt=SECOND',
     'https://relay.example/moq?jwt=SECOND#x',
+    'https://user:pw@relay.example/moq?jwt=SECOND',
+    'https://user@relay.example/moq?jwt=SECOND',
+    'moqt://relay.example/moq?jwt=SECOND',
     'not a url',
   ])('refuses %s and keeps the configured URL', async url => {
     const h = harness();
@@ -55,7 +58,23 @@ describe('MoqtPlayer.setUrl', () => {
     await h.player.destroy();
   });
 
+  it('tells hosts apart for a scheme whose URL origin is opaque', async () => {
+    const dialed: string[] = [];
+    const player = new MoqtPlayer({
+      url: 'moqt://a.example/moq?jwt=FIRST', namespace: 'live/x', draftVersion: 18,
+      createConnection: () => new MoqtConnection(18) as unknown as PlayerConnection,
+      createTransport: url => { dialed.push(url); return Promise.reject(new Error('refused by the test')); },
+    });
+    expect(() => player.setUrl('moqt://b.example/moq?jwt=SECOND')).toThrow('only the query string');
+    player.setUrl('moqt://a.example/moq?jwt=SECOND');
+    await player.migrate(new MoqtConnection(18) as unknown as PlayerConnection).catch(() => {});
+    expect(dialed).toEqual(['moqt://a.example/moq?jwt=SECOND']);
+    await player.destroy();
+  });
+
   it('shows a relay URL without its query string', () => {
+    expect(urlWithoutQuery('moqt://relay.example:4443/moq?jwt=FIRST')).toBe('moqt://relay.example:4443/moq');
+    expect(urlWithoutQuery('https://user:pw@relay.example/moq?jwt=FIRST')).toBe('https://relay.example/moq');
     expect(urlWithoutQuery(FIRST)).toBe('https://relay.example/moq');
     expect(urlWithoutQuery('nothing ?jwt=FIRST')).toBe('(invalid URL)');
   });

@@ -31,13 +31,34 @@ export function buildConnectUrl(config: MoqtPlayerConfig, urlOverride?: string):
 }
 
 /**
+ * The endpoint a relay URL names: scheme, host with port, and path, without
+ * its query string. Compared part by part rather than through `URL.origin`,
+ * which is the string "null" for a scheme such as `moqt:` and so equal for
+ * every host.
+ *
+ * @throws {TypeError} a string that is not a URL.
+ */
+export function relayEndpoint(url: string): string {
+  const parsed = new URL(url);
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+}
+
+/** Whether two relay URLs name the same endpoint, differing at most in their query string. */
+export function sameRelayEndpoint(a: string, b: string): boolean {
+  try {
+    return relayEndpoint(a) === relayEndpoint(b);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A relay URL for a log line: without its query string, which is where a relay
- * that takes a token in its own address keeps it.
+ * that takes a token in its own address keeps it, and without user info.
  */
 export function urlWithoutQuery(url: string): string {
   try {
-    const parsed = new URL(url);
-    return `${parsed.origin}${parsed.pathname}`;
+    return relayEndpoint(url);
   } catch {
     return '(invalid URL)';
   }

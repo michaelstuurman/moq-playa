@@ -1595,6 +1595,12 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     });
     if (outputSignal?.aborted) transportAbort.abort(outputSignal.reason);
     player = p;
+    // A relay token renewed while this start was under way: the listener had
+    // no player to tell, or told the one before this.
+    if (fragmentRelayUrl !== undefined && fragmentRelayUrl !== relayUrl) {
+        try { p.setUrl(fragmentRelayUrl); }
+        catch { window.location.reload(); }
+    }
     startRotation(p);
     let starting = true;
     let startupError: PlaybackStartFailure | undefined;

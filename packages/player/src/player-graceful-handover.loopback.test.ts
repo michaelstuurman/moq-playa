@@ -1699,6 +1699,25 @@ describe.each([16, 18, 22, 23] as const)('draft-%i graceful session handover', d
     } finally { await h.destroy(); }
   });
 
+  it('follows a query-string renewal made while an empty-GOAWAY move is under way', async () => {
+    const h = await fixture(draft);
+    try {
+      h.player.setUrl(`${OLD_URL}?jwt=SECOND`);
+      await h.old.goaway('');
+      // The move was begun with SECOND; the application renews before it lands.
+      h.player.setUrl(`${OLD_URL}?jwt=THIRD`);
+      await h.next.accept('catalog', 100n);
+      await h.next.send('catalog', catalog());
+      await h.next.accept('video', 200n);
+      await h.next.accept('audio', 201n);
+      await flush(512);
+      await h.next.goaway('');
+      await flush(512);
+      expect(h.transportCalls).toEqual([OLD_URL, `${OLD_URL}?jwt=SECOND`, `${OLD_URL}?jwt=THIRD`]);
+      expect(h.errors).toEqual([]);
+    } finally { await h.destroy(); }
+  });
+
   it('uses the adopted endpoint for an empty GOAWAY received during old-session retirement', async () => {
     const h = await fixture(draft);
     const retirement = deferred<void>();

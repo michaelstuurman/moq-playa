@@ -135,3 +135,25 @@ it('logs the connection of a relay from the fragment without its token', async (
     await f.close();
   }
 });
+
+it('hands a token renewed during startup to the player that was being made', async () => {
+  let renew = () => {};
+  const f = fixture((player, index) => {
+    if (index !== 1) return;
+    renew();
+    expect(player.setUrl).not.toHaveBeenCalled();
+  }, { hash: relayHash('SECRET1'), search: '' });
+  renew = () => {
+    for (const listener of f.hashListeners) {
+      listener({ oldURL: `https://player.test/${relayHash('SECRET1')}`, newURL: `https://player.test/${relayHash('SECRET2')}` });
+    }
+  };
+  try {
+    await f.context.startPlayback();
+    expect(f.playerOptions[0]!.url).toBe('https://relay.test/?jwt=SECRET1');
+    expect(f.instances[0]!.setUrl.mock.calls).toEqual([['https://relay.test/?jwt=SECRET2']]);
+    expect(f.reload).not.toHaveBeenCalled();
+  } finally {
+    await f.close();
+  }
+});

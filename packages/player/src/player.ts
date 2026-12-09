@@ -161,7 +161,7 @@ import { LocRateOutput } from './loc-rate-output.js';
 import { StatsAccumulator } from './stats.js';
 import type { PlayerStats, VideoEncodeObservation, VideoPresentationObservation } from './stats.js';
 import type { CmafAssemblerLike, CmafSourceReceipt } from './interfaces.js';
-import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason, urlWithoutQuery } from './player-connect.js';
+import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason, relayEndpoint, sameRelayEndpoint, urlWithoutQuery } from './player-connect.js';
 import { computePlaybackDelayUs,
   createPipelines,
   configurePipelines,
@@ -6349,17 +6349,16 @@ export class MoqtPlayer {
    */
   setUrl(url: string): void {
     if (this._destroyed) return;
-    const endpoint = (value: string): string => {
-      const parsed = new URL(value);
-      if (parsed.hash !== '' || value.includes('#')) throw new Error('setUrl: a relay URL has no fragment');
-      return `${parsed.origin}${parsed.pathname}`;
-    };
-    const current = this.config.url;
-    if (endpoint(url) !== endpoint(current)) {
+    const parsed = new URL(url);
+    if (parsed.hash !== '' || url.includes('#')) throw new Error('setUrl: a relay URL has no fragment');
+    if (parsed.username !== '' || parsed.password !== '') throw new Error('setUrl: a relay URL has no user info');
+    if (relayEndpoint(url) !== relayEndpoint(this.config.url)) {
       throw new Error('setUrl: only the query string of the relay URL may change');
     }
+    // While the session is on the configured endpoint, however that endpoint
+    // was last spelled, a GOAWAY without a URI follows the renewal too.
+    if (sameRelayEndpoint(this.activeEndpoint, this.config.url)) this.activeEndpoint = url;
     this.config = { ...this.config, url };
-    if (this.activeEndpoint === current) this.activeEndpoint = url;
   }
 
   async migrate(newConnection: MoqtConnection): Promise<void> {
@@ -8780,7 +8779,11 @@ export class MoqtPlayer {
     // drain and the queued-GOAWAY processing that follow can both act on an
     // empty New Session URI from the replacement, and they must resolve it
     // against the endpoint we just adopted.
-    if (txn.target !== undefined) this.activeEndpoint = txn.target;
+    // A target on the configured endpoint was spelled when the attempt began;
+    // `setUrl` may have renewed its query string since.
+    if (txn.target !== undefined) {
+      this.activeEndpoint = sameRelayEndpoint(txn.target, this.config.url) ? this.config.url : txn.target;
+    }
     // The superseded session's catalog delivery is quarantined for BOTH
     // migration flavors: if old and new sessions reuse an alias, late
     // old-session catalog data must never reach the new coordinator.
@@ -13109,7 +13112,8 @@ export class MoqtPlayer {
     }
     // §9.4 / §10.4 / §9.2: an empty New Session URI reuses the CURRENT session
     // URI — the endpoint we are actually on, not the configured origin.
-    const uri = newSessionUri || this.activeEndpoint;
+    const uri = newSessionUri
+      || (sameRelayEndpoint(this.activeEndpoint, this.config.url) ? this.config.url : this.activeEndpoint);
     if (this.handoverBlocked()) {
       // A handoff is in flight (staged-event drain or old-session retirement
       // still holds the single-flight slot). Starting a migration now would be
