@@ -237,6 +237,7 @@ export class FakePlayer {
     autoQuality: true
   };
   readonly load = vi.fn(async () => {});
+  readonly setUrl = vi.fn((_url: string) => {});
   readonly play = vi.fn(() => {
     this.state = 'playing';
   });

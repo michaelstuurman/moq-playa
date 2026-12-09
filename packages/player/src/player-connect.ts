@@ -31,6 +31,19 @@ export function buildConnectUrl(config: MoqtPlayerConfig, urlOverride?: string):
 }
 
 /**
+ * A relay URL for a log line: without its query string, which is where a relay
+ * that takes a token in its own address keeps it.
+ */
+export function urlWithoutQuery(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '(invalid URL)';
+  }
+}
+
+/**
  * Why a GOAWAY New Session URI cannot be used as a migration target, or null
  * if it can. The field is peer-controlled text (a misbehaving relay has been
  * observed placing its own error string there), so it must be validated

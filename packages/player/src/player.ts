@@ -161,7 +161,7 @@ import { LocRateOutput } from './loc-rate-output.js';
 import { StatsAccumulator } from './stats.js';
 import type { PlayerStats, VideoEncodeObservation, VideoPresentationObservation } from './stats.js';
 import type { CmafAssemblerLike, CmafSourceReceipt } from './interfaces.js';
-import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason } from './player-connect.js';
+import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason, urlWithoutQuery } from './player-connect.js';
 import { computePlaybackDelayUs,
   createPipelines,
   configurePipelines,
@@ -879,7 +879,7 @@ export class MoqtPlayer {
   /** Player version (set at build time). */
   static readonly version = '0.7.0';
 
-  private readonly config: MoqtPlayerConfig & { readonly catalogTrackName: string };
+  private config: MoqtPlayerConfig & { readonly catalogTrackName: string };
   private readonly emitter = new TypedEmitter<PlayerEventMap>();
   private _selection: MediaSelectionSnapshot = emptyMediaSelection();
   private readonly selectedOutputOwners = new Map<'video' | 'audio', { selection: object; key: string }>();
@@ -5131,7 +5131,7 @@ export class MoqtPlayer {
     this._selection = emptyMediaSelection(this._selection.revision + 1, this.config.autoQuality !== false);
     this.transitionState(PlayerState.LOADING);
     this._stats.recordLoadStart();
-    this.log.info('Connecting to %s', this.config.url);
+    this.log.info('Connecting to %s', urlWithoutQuery(this.config.url));
 
     this.emitter.emit('session_connecting', {
       type: 'session_connecting',
@@ -6333,6 +6333,35 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-transport-16 §3.5 (Migration)
    * @see draft-ietf-moq-transport-16 §8.4.1 (Graceful Subscriber Relay Switchover)
    */
+  /**
+   * Replace the query string of the relay URL for the connections this player
+   * opens from now on: {@link migrate}, a GOAWAY that names no new URI, and a
+   * later {@link load}. For a relay that takes a short-lived token in its own
+   * address (`?jwt=…`), which the application renews while playing.
+   *
+   * The session in progress is not touched. Scheme, host, port and path must
+   * be those of the configured URL: `config.url` stays the origin that
+   * authorization was granted against, so this never moves where credentials
+   * are sent. A session that a GOAWAY has moved to another endpoint keeps
+   * that endpoint.
+   *
+   * @throws {Error} a URL that is not valid, or that differs in more than its query string.
+   */
+  setUrl(url: string): void {
+    if (this._destroyed) return;
+    const endpoint = (value: string): string => {
+      const parsed = new URL(value);
+      if (parsed.hash !== '' || value.includes('#')) throw new Error('setUrl: a relay URL has no fragment');
+      return `${parsed.origin}${parsed.pathname}`;
+    };
+    const current = this.config.url;
+    if (endpoint(url) !== endpoint(current)) {
+      throw new Error('setUrl: only the query string of the relay URL may change');
+    }
+    this.config = { ...this.config, url };
+    if (this.activeEndpoint === current) this.activeEndpoint = url;
+  }
+
   async migrate(newConnection: MoqtConnection): Promise<void> {
     if (!this.config.createTransport) {
       throw new Error('Cannot migrate: createTransport not configured (external adapter mode)');
@@ -9196,7 +9225,7 @@ export class MoqtPlayer {
     );
 
     this._stats.recordReconnect();
-    this.log.info('Session migrated to %s', url);
+    this.log.info('Session migrated to %s', urlWithoutQuery(url));
     this.emitter.emit('session_migrated', { type: 'session_migrated' });
   }
 

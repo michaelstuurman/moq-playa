@@ -85,12 +85,18 @@ window.addEventListener('hashchange', (event) => {
     const oldHash = new URL(event.oldURL).hash;
     const newHash = new URL(event.newURL).hash;
     if (fragmentRelayUrl !== undefined && onlyRelayChanged(oldHash, newHash)) {
-        // A renewed relay token: the session in progress keeps playing, the
-        // next connection dials with the new value. A value that does not
-        // read is another link, which loads again and is refused there.
+        // A renewed relay token: the session in progress keeps playing, and
+        // every later connection dials with the new value: a reconnect, and
+        // through the player a session rotation or a GOAWAY move. A value
+        // that does not read, or that names another relay than the player
+        // is on, is another link: it loads again.
         try {
             const renewed = readMsfLink(newHash, window.location.search)?.relayUrl;
-            if (renewed !== undefined) { fragmentRelayUrl = renewed; return; }
+            if (renewed !== undefined) {
+                player?.setUrl(renewed);
+                fragmentRelayUrl = renewed;
+                return;
+            }
         } catch { /* falls through to the reload */ }
     }
     const oldMsf = /^#msf:/i.test(oldHash) ? oldHash : '';
@@ -1622,7 +1628,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
 
     // ── Wire player events ──────────────────────────────────────────
 
-    on('session_connecting', (e) => log(`Connecting to ${e.url}...`));
+    on('session_connecting', (e) => log(`Connecting to ${fragmentRelayUrl !== undefined ? relayForLog(e.url) : e.url}...`));
     on('session_established', () => log('Session established.'));
     on('session_goaway', (e) => log(`GOAWAY: ${e.newSessionUri ?? 'no URI'}`));
     on('session_closed', (e) => log(`Closed: ${e.reason ?? 'clean'}`));

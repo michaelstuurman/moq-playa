@@ -67,8 +67,10 @@ it('takes a renewed relay token without loading again, for the next connection',
       listener({ oldURL: `https://player.test/${relayHash('SECRET1')}`, newURL: `https://player.test/${relayHash('SECRET2')}` });
     }
     expect(f.reload).not.toHaveBeenCalled();
-    // The session in progress is left alone.
+    // The session in progress is left alone, and its player is told for
+    // its own later connections (session rotation, GOAWAY).
     expect(f.playerOptions).toHaveLength(1);
+    expect(f.instances[0]!.setUrl.mock.calls).toEqual([['https://relay.test/?jwt=SECRET2']]);
     await f.context.stopPlayback();
     await f.context.startPlayback();
     expect(f.playerOptions).toHaveLength(2);
@@ -101,6 +103,34 @@ it('refuses a relay in the fragment beside ?url=', async () => {
     await expect(f.context.startPlayback()).rejects.toThrow();
     expect(f.playerOptions).toHaveLength(0);
     expect(f.logs.join('\n')).not.toContain('SECRET1');
+  } finally {
+    await f.close();
+  }
+});
+
+it('loads again when the player refuses the renewed relay', async () => {
+  const f = fixture(player => { player.setUrl.mockImplementation(() => { throw new Error('another relay'); }); }, { hash: relayHash('SECRET1'), search: '' });
+  try {
+    await f.context.startPlayback();
+    const other = `#msf:live--catalog&relay=${encodeURIComponent('https://other.test/?jwt=SECRET2')}`;
+    for (const listener of f.hashListeners) {
+      listener({ oldURL: `https://player.test/${relayHash('SECRET1')}`, newURL: `https://player.test/${other}` });
+    }
+    expect(f.reload).toHaveBeenCalledTimes(1);
+  } finally {
+    await f.close();
+  }
+});
+
+it('logs the connection of a relay from the fragment without its token', async () => {
+  const f = fixture(undefined, { hash: relayHash('abcdefgh'), search: '' });
+  try {
+    await f.context.startPlayback();
+    for (const listener of f.instances[0]!.listeners.get('session_connecting') ?? []) {
+      listener({ type: 'session_connecting', url: 'https://relay.test/?jwt=abcdefgh' });
+    }
+    expect(f.logs).toContain('Connecting to https://relay.test/...');
+    expect(f.logs.join('\n')).not.toContain('abcdefgh');
   } finally {
     await f.close();
   }
