@@ -45,7 +45,7 @@ import type { CatalogTrack } from '@openmoq/msf';
 import { renderTrackMenus, playbackOwnerIsCurrent, selectionMenus, updateSelectionLink,
     type PresentationChoice } from './selection-controls.js';
 import { TeardownBarrier, ViewRetuner, parseVideoAltGroup, waitForOutput } from './view-selection.js';
-import { readMsfLink, type PlayerMsfLink } from './msf-link.js';
+import { onlyRelayChanged, readMsfLink, relayForLog, type PlayerMsfLink } from './msf-link.js';
 import { afterDelay, announcedChanges, announcedKeys, prelicenseDelay } from './key-rotation.js';
 
 // ─── Settings Modal ──────────────────────────────────────────────────
@@ -77,10 +77,22 @@ let msfLink: PlayerMsfLink | undefined;
 let msfRefusal: string | undefined;
 try { msfLink = readMsfLink(window.location.hash, window.location.search); }
 catch (error) { msfRefusal = (error as Error).message; }
+// The relay named in the fragment, with its token: never logged. An embedding
+// page renews the token by changing only this value; see the listener below.
+let fragmentRelayUrl: string | undefined = msfLink?.relayUrl;
 // A fragment-only change does not load the page again by itself.
 window.addEventListener('hashchange', (event) => {
     const oldHash = new URL(event.oldURL).hash;
     const newHash = new URL(event.newURL).hash;
+    if (fragmentRelayUrl !== undefined && onlyRelayChanged(oldHash, newHash)) {
+        // A renewed relay token: the session in progress keeps playing, the
+        // next connection dials with the new value. A value that does not
+        // read is another link, which loads again and is refused there.
+        try {
+            const renewed = readMsfLink(newHash, window.location.search)?.relayUrl;
+            if (renewed !== undefined) { fragmentRelayUrl = renewed; return; }
+        } catch { /* falls through to the reload */ }
+    }
     const oldMsf = /^#msf:/i.test(oldHash) ? oldHash : '';
     const newMsf = /^#msf:/i.test(newHash) ? newHash : '';
     if (oldMsf !== newMsf) window.location.reload();
@@ -118,7 +130,11 @@ const namespaceArg: string | readonly string[] = msfLink?.namespace ?? queryName
     }
 
     function prefillUrlField() {
-        sUrl.value = params.get('url') ?? discoveredRelayUrl() ?? '';
+        // Shown without its token, not editable: the fragment sets it.
+        sUrl.disabled = fragmentRelayUrl !== undefined;
+        sUrl.value = fragmentRelayUrl !== undefined
+            ? relayForLog(fragmentRelayUrl)
+            : params.get('url') ?? discoveredRelayUrl() ?? '';
         if (sUrl.value || modalDiscovery) return;
         modalDiscovery = new AbortController();
         void resolveRelayEndpoint({ signal: modalDiscovery.signal }).then(
@@ -179,7 +195,7 @@ const namespaceArg: string | readonly string[] = msfLink?.namespace ?? queryName
         const gap = sGap.value.trim();
         const catalogJson = sCatalog.value.trim();
 
-        if (url) newParams.set('url', url);
+        if (url && !sUrl.disabled) newParams.set('url', url);
         if (ns && ns !== 'live' && !sNs.disabled) newParams.set('ns', ns);
         if (sAuthProfile.value !== 'cat4moq') newParams.set('authProfile', sAuthProfile.value);
         if (authorityValue) newParams.set('authority', authorityValue);
@@ -1368,8 +1384,12 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     startupDiscovery = discovery;
     let relayUrl: string;
     try {
-        log('Discovering relay endpoint...');
-        relayUrl = await resolveRelayEndpoint({ signal: discovery.signal });
+        if (fragmentRelayUrl !== undefined) {
+            relayUrl = fragmentRelayUrl;
+        } else {
+            log('Discovering relay endpoint...');
+            relayUrl = await resolveRelayEndpoint({ signal: discovery.signal });
+        }
     } catch (err) {
         if (epoch !== playEpoch) return;         // superseded by Stop
         log(`Endpoint discovery failed: ${(err as Error).message}`);
@@ -1383,7 +1403,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     }
     if (epoch !== playEpoch) return;             // superseded while discovering
 
-    log(`Relay: ${relayUrl}`);
+    log(`Relay: ${fragmentRelayUrl !== undefined ? relayForLog(relayUrl) : relayUrl}`);
     log(`Namespace: ${Array.isArray(namespaceArg) ? `[${namespaceArg.map(f => `"${f}"`).join(', ')}]` : namespaceArg}`);
     if (msfLink) {
         log(`MSF URL: track "${msfLink.catalogTrackName}"${msfLink.authorization ? ', c4m token' : ''}${msfLink.licenseUrl ? ', license URL' : ''}`);

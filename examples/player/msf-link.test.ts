@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readMsfLink } from './msf-link.js';
+import { onlyRelayChanged, readMsfLink, relayForLog } from './msf-link.js';
 
 const ctx = { operation: 'SETUP' as const, draftVersion: 16 as const, relayUrl: 'https://relay.test/moq', signal: new AbortController().signal };
 
@@ -33,6 +33,50 @@ describe('player MSF link', () => {
     const hash = `#msf:live--catalog&license=${encodeURIComponent(licenseUrl)}`;
     expect(hash.slice(1)).not.toContain('?');
     expect(readMsfLink(hash, '')).toEqual({ namespace: ['live'], catalogTrackName: 'catalog', licenseUrl, notes: [] });
+  });
+
+  it('reads the page\'s own relay parameter, percent-decoded, in place of ?url=', () => {
+    const relayUrl = 'https://relay.test/?jwt=a.b-c_d';
+    const hash = `#msf:live--catalog&relay=${encodeURIComponent(relayUrl)}`;
+    expect(hash.slice(1)).not.toContain('?');
+    expect(readMsfLink(hash, '?v=18')).toEqual({ namespace: ['live'], catalogTrackName: 'catalog', relayUrl, notes: [] });
+    expect(readMsfLink(hash, '?url=')!.relayUrl).toBe(relayUrl);
+  });
+
+  it('refuses a relay in the fragment and in ?url= together, without echoing either', () => {
+    const hash = `#msf:live--catalog&relay=${encodeURIComponent('https://relay.test/?jwt=SECRET1')}`;
+    const message = (() => { try { readMsfLink(hash, '?url=https%3A%2F%2Frelay.test%2F%3Fjwt%3DSECRET2'); return ''; } catch (error) { return (error as Error).message; } })();
+    expect(message).toBe('MSF URL and ?url= both set the same thing; remove ?url=');
+  });
+
+  it.each(['relay=', 'relay=%ff', 'relay=relay.test', 'relay=http%3A%2F%2Frelay.test%2F', 'relay=wss%3A%2F%2Frelay.test%2F',
+    'relay=https%3A%2F%2Fuser%3ASECRET%40relay.test%2F', 'relay=https%3A%2F%2Frelay.test%2F%23SECRET',
+    'relay=https%3A%2F%2Fa.test%2F&relay=https%3A%2F%2Fb.test%2F'])('rejects %j without echoing it', parameters => {
+    const message = (() => { try { readMsfLink(`#msf:live--catalog&${parameters}`, ''); return ''; } catch (error) { return (error as Error).message; } })();
+    expect(message).toMatch(/^MSF URL (repeats the relay parameter|relay parameter must be)/);
+    expect(message).not.toMatch(/SECRET|a\.test|relay\.test/);
+  });
+
+  it('shows a relay without its query string', () => {
+    expect(relayForLog('https://relay.test:4443/moq?jwt=SECRET')).toBe('https://relay.test:4443/moq');
+    expect(relayForLog('https://relay.test/?jwt=SECRET')).toBe('https://relay.test/');
+    expect(relayForLog('not a url ?jwt=SECRET')).toBe('relay');
+  });
+
+  it.each([
+    ['#msf:live--catalog&relay=a', '#msf:live--catalog&relay=b', true],
+    ['#msf:live--catalog&relay=a&license=x', '#msf:live--catalog&relay=b&license=x', true],
+    ['#msf:live--catalog&license=x&relay=a', '#msf:live--catalog&license=x&relay=b', true],
+    ['#msf:live--catalog&relay=a', '#msf:live--catalog&relay=a', false],
+    ['#msf:live--catalog&relay=a', '#msf:other--catalog&relay=b', false],
+    ['#msf:live--catalog&relay=a&license=x', '#msf:live--catalog&relay=b&license=y', false],
+    ['#msf:live--catalog&relay=a&c4m=YQ', '#msf:live--catalog&relay=b&c4m=Yg', false],
+    ['#msf:live--catalog', '#msf:live--catalog&relay=b', false],
+    ['#msf:live--catalog&relay=a', '#msf:live--catalog', false],
+    ['#msf:live--catalog&relay=a', '#msf:live--catalog&relay=b&relay=c', false],
+    ['#top&relay=a', '#top&relay=b', false],
+  ])('tells a renewed relay from another link: %s → %s', (oldHash, newHash, expected) => {
+    expect(onlyRelayChanged(oldHash, newHash)).toBe(expected);
   });
 
   it('reads the FairPlay license and certificate parameters', () => {

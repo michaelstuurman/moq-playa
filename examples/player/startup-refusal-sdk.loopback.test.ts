@@ -110,6 +110,7 @@ function fixture(acceptWatch = false) {
     log: (x: string) => logs.push(x),
     namespaceArg: 'live',
     msfLink: undefined,
+    fragmentRelayUrl: undefined,
     msfRefusal: undefined,
     startLiveEdgeController: () => {},
     startRotation: () => {},

@@ -4,7 +4,7 @@ import ts from 'typescript';
 import { vi } from 'vitest';
 import { buildCatalogSelection, PlayerErrorCode, usesMsePath } from '@openmoq/player';
 import type { PlayerError, MediaSelectionSnapshot } from '@openmoq/player';
-import { readMsfLink } from './msf-link.js';
+import { onlyRelayChanged, readMsfLink, relayForLog } from './msf-link.js';
 import { TeardownBarrier, parseVideoAltGroup, waitForOutput } from './view-selection.js';
 import { playbackOwnerIsCurrent, selectionMenus } from './selection-controls.js';
 
@@ -80,7 +80,7 @@ export async function flush() {
 }
 
 export function fixture(configure?: (p: FakePlayer, index: number) => void, page?: { hash: string; search: string }) {
-  const playerOptions: Array<{ namespace: string | readonly string[]; catalogTrackName?: string }> = [];
+  const playerOptions: Array<{ namespace: string | readonly string[]; catalogTrackName?: string; url?: string }> = [];
   const hashListeners: Array<(event: { oldURL: string; newURL: string }) => void> = [];
   const reload = vi.fn();
   const instances: FakePlayer[] = [], renderers: Array<{
@@ -88,7 +88,7 @@ export function fixture(configure?: (p: FakePlayer, index: number) => void, page
     stop: ReturnType<typeof vi.fn>;
   }> = [], logs: string[] = [];
   class Player extends FakePlayer {
-    constructor(options: { namespace: string | readonly string[]; catalogTrackName?: string }) {
+    constructor(options: { namespace: string | readonly string[]; catalogTrackName?: string; url?: string }) {
       super();
       playerOptions.push(options);
       instances.push(this);
@@ -178,6 +178,9 @@ export function fixture(configure?: (p: FakePlayer, index: number) => void, page
     },
     URL,
     readMsfLink,
+    onlyRelayChanged,
+    relayForLog,
+    fragmentRelayUrl: undefined,
     queryNamespaceArg: 'query-fallback',
     isPlaying: false,
     transitioning: false,

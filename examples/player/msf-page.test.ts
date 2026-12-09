@@ -42,3 +42,66 @@ it.each([
     await f.close();
   }
 });
+
+const relayHash = (jwt: string) => `#msf:live--catalog&relay=${encodeURIComponent(`https://relay.test/?jwt=${jwt}`)}`;
+
+it('dials the relay of the fragment, and logs it without its token', async () => {
+  const f = fixture(undefined, { hash: relayHash('SECRET1'), search: '?v=18' });
+  try {
+    await f.context.startPlayback();
+    expect(f.playerOptions).toHaveLength(1);
+    expect(f.playerOptions[0]!.url).toBe('https://relay.test/?jwt=SECRET1');
+    expect(f.logs).toContain('Relay: https://relay.test/');
+    expect(f.logs.join('\n')).not.toContain('SECRET1');
+    expect(f.logs.join('\n')).not.toContain('Discovering');
+  } finally {
+    await f.close();
+  }
+});
+
+it('takes a renewed relay token without loading again, for the next connection', async () => {
+  const f = fixture(undefined, { hash: relayHash('SECRET1'), search: '' });
+  try {
+    await f.context.startPlayback();
+    for (const listener of f.hashListeners) {
+      listener({ oldURL: `https://player.test/${relayHash('SECRET1')}`, newURL: `https://player.test/${relayHash('SECRET2')}` });
+    }
+    expect(f.reload).not.toHaveBeenCalled();
+    // The session in progress is left alone.
+    expect(f.playerOptions).toHaveLength(1);
+    await f.context.stopPlayback();
+    await f.context.startPlayback();
+    expect(f.playerOptions).toHaveLength(2);
+    expect(f.playerOptions[1]!.url).toBe('https://relay.test/?jwt=SECRET2');
+    expect(f.logs.join('\n')).not.toMatch(/SECRET/);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each([
+  ['a relay that does not read', `#msf:live--catalog&relay=${encodeURIComponent('http://relay.test/')}`],
+  ['another stream', `#msf:other--catalog&relay=${encodeURIComponent('https://relay.test/?jwt=SECRET2')}`],
+  ['no relay any more', '#msf:live--catalog'],
+])('loads again for %s', async (_what, newHash) => {
+  const f = fixture(undefined, { hash: relayHash('SECRET1'), search: '' });
+  try {
+    for (const listener of f.hashListeners) {
+      listener({ oldURL: `https://player.test/${relayHash('SECRET1')}`, newURL: `https://player.test/${newHash}` });
+    }
+    expect(f.reload).toHaveBeenCalledTimes(1);
+  } finally {
+    await f.close();
+  }
+});
+
+it('refuses a relay in the fragment beside ?url=', async () => {
+  const f = fixture(undefined, { hash: relayHash('SECRET1'), search: '?url=https%3A%2F%2Fother.test%2F' });
+  try {
+    await expect(f.context.startPlayback()).rejects.toThrow();
+    expect(f.playerOptions).toHaveLength(0);
+    expect(f.logs.join('\n')).not.toContain('SECRET1');
+  } finally {
+    await f.close();
+  }
+});
