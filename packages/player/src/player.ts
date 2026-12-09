@@ -6345,6 +6345,12 @@ export class MoqtPlayer {
    * are sent. A session that a GOAWAY has moved to another endpoint keeps
    * that endpoint.
    *
+   * While the session is on the configured endpoint (same scheme, host and
+   * path), a GOAWAY without a New Session URI is answered with the configured
+   * URL as last set here, also when the session was reached through a GOAWAY
+   * URI that spelled its own query string for that endpoint: for such an
+   * endpoint the application's query string is the current one.
+   *
    * @throws {Error} a URL that is not valid, or that differs in more than its query string.
    */
   setUrl(url: string): void {
