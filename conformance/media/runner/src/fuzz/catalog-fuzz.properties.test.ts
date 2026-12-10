@@ -144,7 +144,7 @@ describe('Catalog crash fuzz — parseCatalogAuto', () => {
       renderGroup: 1, altGroup: 2, codec: 'av01', mimeType: 'video/mp4',
       framerate: 30, timescale: 90000, bitrate: 1_000_000, width: 1920, height: 1080,
       samplerate: 48000, channelConfig: '2', displayWidth: 1920, displayHeight: 1080,
-      lang: 'en', label: 'Main', initData: 'AAAA', initTrack: 'init',
+      lang: 'en', label: 'Main', initData: 'AAAA', initTrack: 'init', initFromGroup: 0,
       depends: ['x'], temporalId: 1, spatialId: 0, targetLatency: 200, trackDuration: 5000,
       accessibleWindowTime: 3000, keyframeSpacing: 2, packagingMetadata: { streamMapping: 'group' },
       encryptionScheme: 'cenc', authInfo: { token: 'example' },
@@ -163,6 +163,7 @@ describe('Catalog crash fuzz — parseCatalogAuto', () => {
     // Every other field remains covered, including any future additions.
     expect(Object.keys(t).sort()).toEqual(Object.keys(track).filter(key => key !== 'resolvedNamespace').sort());
     expect(t).not.toHaveProperty('resolvedNamespace');
+    expect(t['initFromGroup']).toBe('0');
     // A spot-check of the string-rendered numerics and the array field.
     expect(t['displayWidth']).toBe('1920');
     expect(t['depends']).toEqual(['x']);
