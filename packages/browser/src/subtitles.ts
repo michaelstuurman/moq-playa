@@ -8,20 +8,23 @@ export class SubtitleControl {
   private active = '';
   private token: object | null = null;
   private zero = NaN;
+  private storeToken: object | null = null;
   private installed = new Map<string, VTTCue>();
   private menuState = '';
   private timer: ReturnType<typeof setInterval> | undefined;
   private disposed = false;
   private readonly refresh = () => this.render();
   constructor(private readonly video: HTMLVideoElement, private readonly menu: HTMLSelectElement,
-              private readonly player: Pick<MoqtPlayer, 'subtitleTracks' | 'subtitlePlacement'>) {
-    menu.onchange = () => this.update();
+              private readonly player: Pick<MoqtPlayer, 'subtitleTracks' | 'subtitlePlacement'>,
+              private readonly preference: {key: string} = {key: ''}) {
+    menu.onchange = () => { this.preference.key = this.menu.value; this.update(); };
     video.addEventListener('seeking', this.refresh);
     this.timer = setInterval(() => { if(this.menu.value) this.render(); }, 100);
     this.update();
   }
   receive(event: PlayerEventMap['event_timeline']): void {
     if (this.disposed || event.eventType !== WEBVTT_EVENT_TYPE || !event.trackKey) return;
+    this.checkPlacement();
     let store = this.tracks.get(event.trackKey);
     if (!store) {
       const source = this.player.subtitleTracks.find(t => t.key === event.trackKey);
@@ -39,7 +42,7 @@ export class SubtitleControl {
       this.menuState = signature;
       const allowed = new Set(choices.map(t => t.key));
       for (const key of this.tracks.keys()) if (!allowed.has(key)) this.tracks.delete(key);
-      const previous = this.menu.value;
+      const previous = this.preference.key;
       const names = new Intl.DisplayNames([navigator.language], {type:'language'});
       this.menu.replaceChildren(new Option('Subtitles off', ''));
       for (const item of choices) {
@@ -80,9 +83,20 @@ export class SubtitleControl {
     }
     this.token = null;
   }
-  private render(): void {
-    if (!this.element) return;
+  private checkPlacement() {
     const p = this.player.subtitlePlacement;
+    const next = p?.token ?? null;
+    if (this.storeToken !== next) {
+      // Pending cues before the first proven placement belong to the incoming
+      // epoch. Once an established epoch ends, discard its history, even offscreen.
+      if (this.storeToken !== null) this.tracks.clear();
+      this.storeToken = next;
+    }
+    return p;
+  }
+  private render(): void {
+    const p = this.checkPlacement();
+    if (!this.element) return;
     if (!p || p.token !== this.token || p.zeroSeconds !== this.zero) {
       this.clearCues(); this.token = p?.token ?? null; this.zero = p?.zeroSeconds ?? NaN;
     }

@@ -55,6 +55,10 @@ async function fixture(version = 'draft-02', initial: Record<string, unknown> = 
   await server.acceptSubscribe(requests.find(r => r.name === 'v')!.id, 200n); await flush(256); player.play();
   let object = 0n;
   return { player, server, requests, configurations, destroyed, errors, audioConfigurations, mediaInitializations, mediaDestroyed, get catalog() { return catalog; },
+    async delta(op: 'add' | 'remove', track: Record<string, unknown>) {
+      await server.sendObject(stream, ++object, enc({generatedAt: Number(object), deltaUpdate:[{op,tracks:[track]}]}));
+      await flush(512);
+    },
     async update(fields: Record<string, unknown>, parentName = 'v') {
       await server.sendObject(stream, ++object, enc({ generatedAt: Number(object), deltaUpdate: [
         { op: 'update', tracks: [{ parentName, ...fields }] },
@@ -706,5 +710,20 @@ it('releases the live renderer on public destruction and retains its final count
     await f.player.destroy();
     expect(strongReferences(f.player).has(renderer)).toBe(false);
     expect(f.player.stats.framesDropped).toBe(4);
+  } finally { await f.close(); }
+});
+
+it('subscribes a delta-added WebVTT track once, removes it and accepts its return', async () => {
+  const f = await fixture();
+  const track = {name:'captions',packaging:'eventtimeline',role:'subtitle',mimeType:'application/json',
+    isLive:true,lang:'nl',eventType:'urn:msf:captions:webvtt',depends:['v']};
+  const requests = () => f.requests.filter(r => r.name === track.name);
+  try {
+    expect(requests()).toHaveLength(0); await f.delta('add', track);
+    expect(requests()).toHaveLength(1); await f.server.acceptSubscribe(requests()[0]!.id, 301n); await flush(256);
+    expect(f.player.subtitleTracks.map(t => t.name)).toEqual(['captions']);
+    await f.update({bitrate:3_000_000}); expect(requests()).toHaveLength(1);
+    await f.delta('remove', {name:'captions'}); expect(f.player.subtitleTracks).toEqual([]);
+    await f.delta('add', track); expect(requests()).toHaveLength(2);
   } finally { await f.close(); }
 });

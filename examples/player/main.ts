@@ -680,6 +680,7 @@ let reconnectCancelled = false; // user pressed Stop during a reconnect loop
 let retryCount = 0;
 let startupDiscovery: AbortController | null = null; // aborts endpoint discovery on Stop
 let startupTransport: AbortController | null = null;
+let subtitlePreference = {key: ''}; // Carried only through automatic retries of this playback.
 let playEpoch = 0;            // bumped by every stopPlayback(); a startPlayback()
                               // that observes a stale epoch must not touch state
 
@@ -715,6 +716,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 /** Tear down and re-tune with bounded backoff. One loop per incident. */
 async function reconnect(reason: string): Promise<void> {
     if (reconnecting || transitioning || !isPlaying) return;
+    const previousSubtitles = subtitlePreference;
     reconnecting = true;
     refreshTrackSelector();
     reconnectCancelled = false;
@@ -732,7 +734,7 @@ async function reconnect(reason: string): Promise<void> {
             try {
                 transitioning = true;
                 loadingSpinner.style.display = '';
-                await withTimeout(startPlayback(), START_ATTEMPT_TIMEOUT_MS, 'tune-in');
+                await withTimeout(startPlayback(undefined, previousSubtitles), START_ATTEMPT_TIMEOUT_MS, 'tune-in');
                 if (reconnectCancelled || !isPlaying) {
                     // A stale completion cannot stop a newer user-owned session.
                     if (playEpoch === attemptEpoch) {
@@ -1369,10 +1371,11 @@ async function prefetchCatalogViaFetch(relayUrl: string, signal: AbortSignal): P
 }
 
 /** Fresh tune-in: connect → catalog → subscribe → play. Re-invokable after stopPlayback(). */
-async function startPlayback(outputSignal?: AbortSignal): Promise<void> {
+async function startPlayback(outputSignal?: AbortSignal, preference = {key: ''}): Promise<void> {
     const epoch = playEpoch;
     await teardownBarrier.wait();
     if (epoch !== playEpoch || outputSignal?.aborted) return;
+    subtitlePreference = preference;
     const transportAbort = new AbortController();
     const abortTransport = () => transportAbort.abort(outputSignal?.reason);
     startupTransport = transportAbort;
@@ -1702,7 +1705,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     });
 
     const menu = videoEl.ownerDocument?.querySelector<HTMLSelectElement>('#subtitle-select');
-    const textControl = menu ? new SubtitleControl(videoEl, menu, p) : null;
+    const textControl = menu ? new SubtitleControl(videoEl, menu, p, subtitlePreference) : null;
     if (textControl) transportAbort.signal.addEventListener('abort', () => textControl.dispose(), {once: true});
     on('event_timeline', event => textControl?.receive(event));
     on('catalog_received', (e) => {

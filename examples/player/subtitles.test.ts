@@ -33,11 +33,13 @@ function fixture(name = 'subtitles.op47') {
   const player = { subtitleTracks: [{key: 'one', name, lang: 'nl'}],
     subtitlePlacement: { token: {}, zeroSeconds: -2 } as {token: object; zeroSeconds: number} | null };
   const video = Object.assign(new EventTarget(), { currentTime: 0, append: vi.fn() });
-  const ctl = new SubtitleControl(video as unknown as HTMLVideoElement, menu as unknown as HTMLSelectElement, player);
+  const pref = { key: '' };
+  const make = () => new SubtitleControl(video as unknown as HTMLVideoElement, menu as unknown as HTMLSelectElement, player, pref);
+  const ctl = make();
   const select = (on: boolean) => { menu.value = on ? 'one' : ''; menu.selectedOptions = [menu.options[on ? 1 : 0]!]; menu.onchange!(); };
   const send = (start: number, end: number, text: string) => ctl.receive({ type:'event_timeline', eventType:WEBVTT_EVENT_TYPE,
     trackKey:'one', trackName:name, records:[{index:{m:start},data:{start,end,text}}] });
-  return { created, select, send, video, player, ctl, menu, current: () => created.at(-1)!.track };
+  return { created, select, send, make, video, player, ctl, menu, current: () => created.at(-1)!.track };
 }
 
 it('places the chosen language on the current video timebase and clears it when placement is lost', () => {
@@ -49,7 +51,7 @@ it('places the chosen language on the current video timebase and clears it when 
     expect([...f.current().cues][0]!.endTime).toBeCloseTo(1.2);
     f.player.subtitlePlacement = null; vi.advanceTimersByTime(110); expect(f.current().cues.size).toBe(0);
     f.player.subtitlePlacement = {token:{},zeroSeconds:0}; vi.advanceTimersByTime(110);
-    expect([...f.current().cues]).toMatchObject([{startTime:3,endTime:3.2,text:'Eén'}]);
+    expect([...f.current().cues]).toHaveLength(0);
     f.select(false); expect(f.created[0]!.remove).toHaveBeenCalled(); expect(f.current().cues.size).toBe(0);
   } finally { f.ctl.dispose(); }
 });
@@ -96,5 +98,34 @@ it('preserves independent overlapping native cues on a regular WebVTT track', ()
   try {
     f.select(true); f.send(3000,3500,'Left'); f.send(3200,3600,'Right');
     expect([...f.current().cues].map(c=>c.text)).toEqual(['Left','Right']);
+  } finally { f.ctl.dispose(); }
+});
+
+it('reconnects to the same selection with a fresh native track when the catalog arrives', () => {
+  const f = fixture();
+  f.select(true); f.send(3000,3500,'old'); f.ctl.dispose();
+  const choices = f.player.subtitleTracks; f.player.subtitleTracks = [];
+  const next = f.make();
+  try {
+    f.player.subtitleTracks = choices; next.update();
+    expect(f.menu.value).toBe('one'); expect(f.current().cues.size).toBe(0);
+    next.receive({type:'event_timeline', eventType:WEBVTT_EVENT_TYPE, trackKey:'one', trackName:'subtitles.op47',
+      records:[{index:{m:3000},data:{start:3000,end:3200,text:'nieuw'}}]});
+    expect([...f.current().cues].map(c => c.text)).toEqual(['nieuw']);
+  } finally { next.dispose(); }
+});
+
+it('retains the first new page after a full old epoch and preserves pre-placement arrivals', () => {
+  const f = fixture();
+  try {
+    for (let i=0;i<256;i++) f.send(100000+i*200,100100+i*200,String(i));
+    f.player.subtitlePlacement = {token:{},zeroSeconds:0};
+    f.send(1000,1200,'new'); f.select(true);
+    expect([...f.current().cues].map(c => c.text)).toEqual(['new']);
+    f.player.subtitlePlacement = null; f.send(2000,2200,'pending');
+    f.player.subtitlePlacement = {token:{},zeroSeconds:-1}; vi.advanceTimersByTime(110);
+    expect([...f.current().cues]).toMatchObject([{startTime:1,text:'pending'}]);
+    f.player.subtitlePlacement.zeroSeconds = -0.5; vi.advanceTimersByTime(110);
+    expect([...f.current().cues]).toMatchObject([{startTime:1.5,text:'pending'}]);
   } finally { f.ctl.dispose(); }
 });
