@@ -62,6 +62,8 @@ async function main(): Promise<void> {
     ...(draftVersion ? { draftVersion } : {})
   });
 
+  player.attachSubtitleMenu(document.querySelector<HTMLSelectElement>('#subtitles')!);
+
   // ── Wire Events ───────────────────────────────────────────────────
 
   player.on('statechange', ({ state }) => {

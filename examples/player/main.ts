@@ -21,6 +21,7 @@ import { MoqtPlayer, PlayerErrorCode, usesMsePath, buildCatalogSelection } from 
 import { MoqtConnection } from '@openmoq/webtransport';
 import { QlogTrace, varint } from '@openmoq/transport';
 import { CATALOG_TRACK_NAME } from '@openmoq/msf';
+import { SubtitleControl } from './subtitles.js';
 import { log } from '../shared/log.js';
 import { namespaceArg as queryNamespaceArg, authority, warmStart, certHash, draftVersion, catalogBootstrap } from '../shared/cert.js';
 import { resolveRelayEndpoint, discoveredRelayUrl } from '../shared/relay-endpoint.js';
@@ -1700,7 +1701,12 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
         }
     });
 
+    const menu = videoEl.ownerDocument?.querySelector<HTMLSelectElement>('#subtitle-select');
+    const textControl = menu ? new SubtitleControl(videoEl, menu, p) : null;
+    if (textControl) transportAbort.signal.addEventListener('abort', () => textControl.dispose(), {once: true});
+    on('event_timeline', event => textControl?.receive(event));
     on('catalog_received', (e) => {
+        textControl?.update();
         catalogSelection = buildCatalogSelection(e.catalog, { catalogNamespace: namespaceArg });
         log(`Catalog: ${e.catalog.tracks.length} tracks`);
         for (const t of e.catalog.tracks) {
@@ -1716,6 +1722,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     });
 
     on('catalog_updated', (e) => {
+        textControl?.update();
         catalogSelection = buildCatalogSelection(e.catalog, { catalogNamespace: namespaceArg });
         buildTrackSelector(p);
         log('Catalog updated (delta).');
@@ -1776,6 +1783,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     }
 
     on('selection_changed', (e) => {
+        textControl?.update();
         if (e.catalog) catalogSelection = buildCatalogSelection(e.catalog, { catalogNamespace: namespaceArg });
         const adopted = selectionMenus(catalogSelection, e.selection);
         const track = adopted.adoptedVideo ?? adopted.adoptedAudio;
@@ -1784,6 +1792,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     });
 
     on('track_subscribed', (e) => {
+        textControl?.update();
         buildTrackSelector(p);
         log(`Subscribed: ${e.trackName} (${e.mediaType}, reqId=${e.requestId})`);
     });

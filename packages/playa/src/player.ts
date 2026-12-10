@@ -48,6 +48,7 @@ import {
   WebAudioOutput,
   MseMediaSource,
   CmafAssembler,
+  SubtitleControl,
   createWebTransport,
 } from '@openmoq/browser';
 
@@ -104,6 +105,7 @@ export class Player {
 
   private readonly engine: MoqtPlayer;
   private presentationRetired = false;
+  private releaseSubtitleMenu: (() => void) | null = null;
   private destroyWork: Promise<void> | null = null;
   private readonly emitter = new TypedEmitter<PlayerEventMap>();
   private readonly container: HTMLElement | null;
@@ -234,6 +236,31 @@ export class Player {
   }
 
   // ─── Properties ──────────────────────────────────────────────────
+
+  /** Bind a caller-owned language selector to native subtitles on the CMAF video.
+   * Subtitles start off. Binding another menu or destroying the player detaches it. */
+  attachSubtitleMenu(menu: HTMLSelectElement): () => void {
+    this.releaseSubtitleMenu?.();
+    if (!this.videoElement || this.presentationRetired) {
+      menu.disabled = true;
+      return () => {};
+    }
+    const control = new SubtitleControl(this.videoElement, menu, this.engine);
+    const update = () => control.update();
+    const remove = [
+      this.engine.on('event_timeline', event => control.receive(event)),
+      ...(['catalog_received', 'catalog_updated', 'selection_changed', 'track_subscribed'] as const)
+        .map(event => this.engine.on(event, update)),
+    ];
+    const release = () => {
+      if (this.releaseSubtitleMenu !== release) return;
+      this.releaseSubtitleMenu = null;
+      for (const off of remove) off();
+      control.dispose();
+    };
+    this.releaseSubtitleMenu = release;
+    return release;
+  }
 
   /** Current player state. */
   get state(): PlayerState { return this._state; }
@@ -644,6 +671,7 @@ export class Player {
     const release = (run: () => void) => {
       try { run(); } catch (error) { failures.push(error); }
     };
+    release(() => this.releaseSubtitleMenu?.());
     release(() => this.timeCtrl?.stop());
     release(() => this.stopStatsTimer());
     // Stop the embedding's render loop immediately; the engine owns the

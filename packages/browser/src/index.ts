@@ -17,6 +17,7 @@ export { AudioAlignedClock } from './audio-aligned-clock.js';
 export { CanvasRenderer } from './canvas-renderer.js';
 export { DeferredAudioOutput } from './deferred-audio-output.js';
 export { WebAudioOutput } from './webaudio-output.js';
+export { SubtitleControl } from './subtitles.js';
 export { MseMediaSource, drmAccessConfigurations } from './mse-adapter.js';
 export { DrmSessionCache } from './drm-session-cache.js';
 export type { DrmSessionCacheOptions, PrelicenseConfig } from './drm-session-cache.js';

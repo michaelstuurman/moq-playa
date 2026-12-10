@@ -48,6 +48,7 @@ import { PlaybackPipeline, SyncController, DeliveryLagDetector, isKeyframePayloa
 import { BufferBasedController } from '@openmoq/playback';
 import type { ClockSource, DecoderCommand, PlaybackEvent, RecoveryAction, RecoveryController, DecoderFeedback, PlaybackInputObserver, AudioTimingSource, VideoTimingSource, PlaybackSample } from '@openmoq/playback';
 import type { AltGroup, CatalogState, CatalogTrack, ResolvedTrackNamespace } from '@openmoq/msf';
+import { WEBVTT_EVENT_TYPE } from './webvtt.js';
 import type { SelectionIntent, TrackIdentity } from './catalog-selection.js';
 import { buildCatalogSelection, resolveSelection } from './catalog-selection.js';
 import { composeSelection } from './selection-composition.js';
@@ -2574,6 +2575,33 @@ export class MoqtPlayer {
 
   /** Accepted/adopted output identities, independent of startup selectors. */
   get selection(): MediaSelectionSnapshot { return this._selection; }
+
+  /** Supported text tracks that accompany the selected video identity. */
+  get subtitleTracks(): readonly { key: string; name: string; lang: string; label?: string }[] {
+    const catalog = this._catalogState ?? this.catalogSlots.catalogManager?.currentState;
+    const video = this._selection.video;
+    if (!catalog || !video || this._destroyed) return [];
+    const key = identityKey(video.namespaceFields, video.name);
+    return catalog.tracks.filter(t => t.packaging === 'eventtimeline' && t.eventType === WEBVTT_EVENT_TYPE
+      && (t.role === 'subtitle' || t.role === 'caption') && t.mimeType === 'application/json'
+      && this.catalogTrackAllowed(t, catalog)
+      && (catalog.msfDraft === 'draft-02' ? resolveTrackDependencies(t, catalog.tracks, catalog).some(d => this.initKey(d) === key)
+        : t.depends?.some(d => typeof d === 'string' && this.initKey(t, d) === key)))
+      .map(t => ({key: this.initKey(t), name: t.name, lang: t.lang ?? 'und', ...(t.label ? {label: t.label} : {})}));
+  }
+
+  /** Source PTS zero on the current MSE video element, including both assembler
+   * rebasing and SourceBuffer.timestampOffset. Unproven placement stays null. */
+  get subtitlePlacement(): { token: object; zeroSeconds: number } | null {
+    if (this._destroyed || this.isTerminalState() || !this._selection.video) return null;
+    const assembler = this.cmafAssembler, source = this.mediaSource;
+    const placement = assembler?.capturePresentationPlacement?.('video');
+    const offset = source?.getTimestampOffset?.('video');
+    const zero = placement?.toRebasedTimeUs(0n);
+    if (!zero || !placement || zero.denominator <= 0n || offset === undefined || !Number.isFinite(offset)) return null;
+    const zeroSeconds = Number(zero.numerator) / Number(zero.denominator) / 1e6 + offset;
+    return Number.isFinite(zeroSeconds) ? {token: placement.token, zeroSeconds} : null;
+  }
 
   /** Canonical raw reference; audio is preferred while it is established. */
   get mediaTimelineReference(): MediaTimelineReference | null {
@@ -5630,6 +5658,7 @@ export class MoqtPlayer {
           const records = parseEventTimeline(obj.payload, catalog?.msfDraft);
           this.emitter.emit('event_timeline', {
             type: 'event_timeline',
+            trackKey: key,
             ...(header === undefined ? {} : { header }),
             trackName,
             eventType,

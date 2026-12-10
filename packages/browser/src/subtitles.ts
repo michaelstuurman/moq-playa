@@ -1,0 +1,89 @@
+import { SubtitleCues, WEBVTT_EVENT_TYPE, type MoqtPlayer, type PlayerEventMap } from '@openmoq/player';
+
+/** A native, removable text track, so the browser schedules cues on video time
+ * and preserves them in fullscreen. One controller owns one playback session. */
+export class SubtitleControl {
+  private tracks = new Map<string, SubtitleCues>();
+  private element: HTMLTrackElement | null = null;
+  private active = '';
+  private token: object | null = null;
+  private zero = NaN;
+  private installed = new Map<string, VTTCue>();
+  private menuState = '';
+  private timer: ReturnType<typeof setInterval> | undefined;
+  constructor(private readonly video: HTMLVideoElement, private readonly menu: HTMLSelectElement,
+              private readonly player: Pick<MoqtPlayer, 'subtitleTracks' | 'subtitlePlacement'>) {
+    menu.onchange = () => this.update();
+    this.timer = setInterval(() => { if(this.menu.value) this.render(); }, 100);
+    this.update();
+  }
+  receive(event: PlayerEventMap['event_timeline']): void {
+    if (event.eventType !== WEBVTT_EVENT_TYPE || !event.trackKey) return;
+    let store = this.tracks.get(event.trackKey);
+    if (!store) {
+      if (!this.player.subtitleTracks.some(t => t.key === event.trackKey) || this.tracks.size >= 16) return;
+      this.tracks.set(event.trackKey, store = new SubtitleCues());
+    }
+    store.add(event.records);
+    if(event.trackKey === this.active) this.render();
+  }
+  update(): void {
+    const choices = this.player.subtitleTracks;
+    const signature = JSON.stringify(choices);
+    if (signature !== this.menuState) {
+      this.menuState = signature;
+      const allowed = new Set(choices.map(t => t.key));
+      for (const key of this.tracks.keys()) if (!allowed.has(key)) this.tracks.delete(key);
+      const previous = this.menu.value;
+      const names = new Intl.DisplayNames([navigator.language], {type:'language'});
+      this.menu.replaceChildren(new Option('Subtitles off', ''));
+      for (const item of choices) {
+        let lang = item.lang;
+        try { lang = names.of(lang) ?? lang; } catch { /* Unrecognized language tag. */ }
+        this.menu.add(new Option([lang, item.label].filter(Boolean).join(' · '), item.key));
+      }
+      this.menu.value = choices.some(c => c.key === previous) ? previous : '';
+      this.menu.disabled = !choices.length;
+    }
+    const selected = choices.find(c => c.key === this.menu.value);
+    if ((selected?.key ?? '') !== this.active) {
+      this.removeTrack(); this.active = selected?.key ?? '';
+      if (selected) {
+        const h = document.createElement('track');
+        h.kind = 'subtitles'; h.label = this.menu.selectedOptions[0]?.text ?? selected.lang; h.srclang = selected.lang;
+        this.video.append(h); h.track.mode = 'showing'; this.element = h;
+      }
+    }
+    this.render();
+  }
+  private clearCues(): void {
+    const track = this.element?.track;
+    if (track) for (const cue of this.installed.values()) track.removeCue(cue);
+    this.installed.clear();
+  }
+  private removeTrack(): void {
+    this.clearCues(); this.element?.remove(); this.element = null; this.token = null;
+  }
+  private render(): void {
+    if (!this.element) return;
+    const p = this.player.subtitlePlacement;
+    if (!p || p.token !== this.token || p.zeroSeconds !== this.zero) {
+      this.clearCues(); this.token = p?.token ?? null; this.zero = p?.zeroSeconds ?? NaN;
+    }
+    if (!p) return;
+    const keep = new Set<string>();
+    for (const s of this.tracks.get(this.active)?.entries ?? []) {
+      const start = Math.max(0, p.zeroSeconds+s.start/1000), end = p.zeroSeconds+s.end/1000;
+      if (end <= start) continue;
+      const key = JSON.stringify([s.start,s.end,s.text]); keep.add(key);
+      if (this.installed.has(key)) continue;
+      const cue = new VTTCue(start,end,s.text);
+      this.element.track.addCue(cue); this.installed.set(key,cue);
+    }
+    for (const [k,v] of this.installed) if (!keep.has(k)) { this.element.track.removeCue(v); this.installed.delete(k); }
+  }
+  dispose(): void {
+    clearInterval(this.timer); this.removeTrack(); this.tracks.clear(); this.menu.onchange = null;
+    this.menu.replaceChildren(new Option('Subtitles off','')); this.menu.disabled = true;
+  }
+}
