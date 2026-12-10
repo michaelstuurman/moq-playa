@@ -27,3 +27,12 @@ it('joins retransmitted OP-47 slices in source order without crossing a real gap
   expect(page.entries).toHaveLength(256);
   const kept=page.entries; put(100,200,'Old'); expect(page.entries).toEqual(kept);
 });
+
+it('accepts a source-time restart in a newer OP-47 group and ignores retired groups', () => {
+  const page=new SubtitleCues(true);
+  const put=(group:bigint, start:number, text:string)=>page.add([{index:{m:start},data:{start,end:start+160,text}}],group);
+  for(let n=0;n<256;n++)put(100n,100000+n*200,String(n));
+  put(99n,1000,'late history'); expect(page.entries).toHaveLength(256);
+  put(101n,1000,'new clock'); put(100n,160000,'late old clock');
+  expect(page.entries).toEqual([{start:1000,end:1160,text:'new clock'}]);
+});

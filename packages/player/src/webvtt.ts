@@ -8,25 +8,56 @@ export interface SubtitleCue { readonly start: number; readonly end: number; rea
 export class SubtitleCues {
   private cues = new Map<string, SubtitleCue>();
   private pages: SubtitleCue[] = [];
+  private newestGroup?: bigint;
+  private firstGroupAfterRestart?: bigint;
 
   /** OP-47 supplies successive closed intervals for a whole page. Ordinary WebVTT
    * cues have independent lifetimes and can overlap, including cues with the same text. */
   constructor(readonly pageSnapshots = false) {}
 
-  add(records: readonly EventTimelineRecord[]): void {
+  add(records: readonly EventTimelineRecord[], group?: bigint): void {
     if (records.length > 256) return;
+    const valid: SubtitleCue[] = [];
     for (const { index, data } of records) {
       if (!('m' in index) || !data || typeof data !== 'object' || Array.isArray(data)) continue;
       const { start, end, text } = data as Partial<SubtitleCue>;
       if (typeof start !== 'number' || typeof end !== 'number' || index.m !== start || start < 0 || end <= start
           || !Number.isSafeInteger(Math.round(start * 1000)) || !Number.isSafeInteger(Math.round(end * 1000))
           || typeof text !== 'string' || text.length > 4096) continue;
-      if (this.pageSnapshots) {
-        this.addPage({start, end, text});
-      } else {
-        const key = JSON.stringify([start, end, text]);
-        if (!this.cues.has(key)) this.cues.set(key, { start, end, text });
+      valid.push({start, end, text});
+    }
+    this.insert(valid, group);
+  }
+
+  merge(other: SubtitleCues): void {
+    // When several groups arrived without a video placement, preserve the
+    // ordering boundary of a restart that was already proved in that batch.
+    if (other.firstGroupAfterRestart !== undefined &&
+        (this.newestGroup === undefined || other.firstGroupAfterRestart > this.newestGroup)) {
+      this.pages = [];
+      this.firstGroupAfterRestart = other.firstGroupAfterRestart;
+    }
+    this.insert(other.entries, other.newestGroup);
+  }
+
+  private insert(entries: readonly SubtitleCue[], group?: bigint): void {
+    if (!entries.length) return;
+    if (this.pageSnapshots && group !== undefined) {
+      if (this.firstGroupAfterRestart !== undefined && group < this.firstGroupAfterRestart) return;
+      // OP-47 emits rolling page snapshots, including recent history. A newer
+      // group's complete batch preceding the entire retained range by over a
+      // second is evidence of a source-time restart. Late older groups and
+      // independent ordinary WebVTT cues must never discard future pages.
+      if (this.newestGroup !== undefined && group > this.newestGroup && this.pages.length &&
+          entries.every(c => c.end + 1000 < this.pages[0]!.start)) {
+        this.pages = [];
+        this.firstGroupAfterRestart = group;
       }
+      if (this.newestGroup === undefined || group > this.newestGroup) this.newestGroup = group;
+    }
+    for (const cue of entries) {
+      if (this.pageSnapshots) this.addPage(cue);
+      else this.cues.set(JSON.stringify([cue.start, cue.end, cue.text]), cue);
     }
     while (this.cues.size > 256) this.cues.delete(this.cues.keys().next().value!);
   }

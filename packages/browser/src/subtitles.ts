@@ -6,9 +6,9 @@ export class SubtitleControl {
   private tracks = new Map<string, SubtitleCues>();
   private element: HTMLTrackElement | null = null;
   private active = '';
-  private token: object | null = null;
   private zero = NaN;
-  private storeToken: object | null = null;
+  private pending = new Map<string, SubtitleCues>();
+  private lastPlacement: { token: object; zeroSeconds: number } | null = null;
   private installed = new Map<string, VTTCue>();
   private menuState = '';
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -24,14 +24,14 @@ export class SubtitleControl {
   }
   receive(event: PlayerEventMap['event_timeline']): void {
     if (this.disposed || event.eventType !== WEBVTT_EVENT_TYPE || !event.trackKey) return;
-    this.checkPlacement();
-    let store = this.tracks.get(event.trackKey);
+    const stores = this.checkPlacement() ? this.tracks : this.pending;
+    let store = stores.get(event.trackKey);
     if (!store) {
       const source = this.player.subtitleTracks.find(t => t.key === event.trackKey);
-      if (!source || this.tracks.size >= 16) return;
-      this.tracks.set(event.trackKey, store = new SubtitleCues(source.name === 'subtitles.op47'));
+      if (!source || stores.size >= 16) return;
+      stores.set(event.trackKey, store = new SubtitleCues(source.name === 'subtitles.op47'));
     }
-    store.add(event.records);
+    store.add(event.records, event.groupId);
     if(event.trackKey === this.active) this.render();
   }
   update(): void {
@@ -41,7 +41,8 @@ export class SubtitleControl {
     if (signature !== this.menuState) {
       this.menuState = signature;
       const allowed = new Set(choices.map(t => t.key));
-      for (const key of this.tracks.keys()) if (!allowed.has(key)) this.tracks.delete(key);
+      for (const stores of [this.tracks, this.pending])
+        for (const key of stores.keys()) if (!allowed.has(key)) stores.delete(key);
       const previous = this.preference.key;
       const names = new Intl.DisplayNames([navigator.language], {type:'language'});
       this.menu.replaceChildren(new Option('Subtitles off', ''));
@@ -81,24 +82,30 @@ export class SubtitleControl {
       this.element.remove();
       this.element = null;
     }
-    this.token = null;
   }
   private checkPlacement() {
     const p = this.player.subtitlePlacement;
-    const next = p?.token ?? null;
-    if (this.storeToken !== next) {
-      // Pending cues before the first proven placement belong to the incoming
-      // epoch. Once an established epoch ends, discard its history, even offscreen.
-      if (this.storeToken !== null) this.tracks.clear();
-      this.storeToken = next;
+    if (!p) return null;
+    // A track switch or a new init invalidates the append proof, even when
+    // both representations place source zero at the same video time. Allow
+    // rounding of up to one 25 fps frame when comparing two proven mappings.
+    const old = this.lastPlacement;
+    if (old && old.token !== p.token && Math.abs(old.zeroSeconds - p.zeroSeconds) > 0.040001)
+      this.tracks.clear();
+    this.lastPlacement = p;
+    for (const [key, waiting] of this.pending) {
+      const current = this.tracks.get(key);
+      if (current) current.merge(waiting);
+      else this.tracks.set(key, waiting);
     }
+    this.pending.clear();
     return p;
   }
   private render(): void {
     const p = this.checkPlacement();
     if (!this.element) return;
-    if (!p || p.token !== this.token || p.zeroSeconds !== this.zero) {
-      this.clearCues(); this.token = p?.token ?? null; this.zero = p?.zeroSeconds ?? NaN;
+    if (!p || p.zeroSeconds !== this.zero) {
+      this.clearCues(); this.zero = p?.zeroSeconds ?? NaN;
     }
     if (!p) return;
     const track = this.element.track, store = this.tracks.get(this.active);
@@ -131,7 +138,7 @@ export class SubtitleControl {
     if (this.disposed) return;
     this.disposed = true;
     this.video.removeEventListener('seeking', this.refresh);
-    clearInterval(this.timer); this.removeTrack(); this.tracks.clear(); this.menu.onchange = null;
+    clearInterval(this.timer); this.removeTrack(); this.tracks.clear(); this.pending.clear(); this.menu.onchange = null;
     this.menu.replaceChildren(new Option('Subtitles off','')); this.menu.disabled = true;
   }
 }

@@ -1,38 +1,15 @@
+import { subtitleElements } from '../../packages/browser/test-support/subtitle-elements.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { WEBVTT_EVENT_TYPE } from '@openmoq/player';
 import { SubtitleControl } from './subtitles.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
-class Cue {
-  track: Track | null = null;
-  constructor(public startTime: number, public endTime: number, readonly text: string) {}
-}
-class Track {
-  mode = 'disabled';
-  cues = new Set<Cue>();
-  addCue(c: Cue) { this.cues.add(c); c.track = this; }
-  removeCue(c: Cue) {
-    if (c.track !== this) throw new DOMException('Cue no longer belongs to track', 'NotFoundError');
-    this.cues.delete(c); c.track = null;
-  }
-  forgetCues() { for (const c of [...this.cues]) this.removeCue(c); }
-}
-class Opt { constructor(readonly text: string, readonly value: string) {} }
 function fixture(name = 'subtitles.op47') {
   vi.useFakeTimers();
-  const created: { track: Track; remove: () => void }[] = [];
-  vi.stubGlobal('Option', Opt); vi.stubGlobal('VTTCue', Cue);
-  vi.stubGlobal('document', { createElement: () => {
-    const element = { track: new Track(), remove: vi.fn() };
-    created.push(element); return element;
-  } });
-  vi.stubGlobal('navigator', { language: 'nl' });
-  const menu = { value: '', options: [] as Opt[], selectedOptions: [] as Opt[], onchange: null as (() => void) | null,
-    replaceChildren(...opts: Opt[]) { this.options = opts; }, add(opt: Opt) { this.options.push(opt); } };
+  const {created, video, menu} = subtitleElements();
   const player = { subtitleTracks: [{key: 'one', name, lang: 'nl'}],
     subtitlePlacement: { token: {}, zeroSeconds: -2 } as {token: object; zeroSeconds: number} | null };
-  const video = Object.assign(new EventTarget(), { currentTime: 0, append: vi.fn() });
   const pref = { key: '' };
   const make = () => new SubtitleControl(video as unknown as HTMLVideoElement, menu as unknown as HTMLSelectElement, player, pref);
   const ctl = make();
@@ -128,4 +105,17 @@ it('retains the first new page after a full old epoch and preserves pre-placemen
     f.player.subtitlePlacement.zeroSeconds = -0.5; vi.advanceTimersByTime(110);
     expect([...f.current().cues]).toMatchObject([{startTime:1.5,text:'pending'}]);
   } finally { f.ctl.dispose(); }
+});
+
+it.each(['subtitles.op47','ordinary'])('retains a spanning and a future cue across a proved quality change (%s)', name => {
+  const f=fixture(name);
+  try {
+    f.select(true); f.send(2400,4000,'spanning'); f.send(5000,6000,'future');
+    f.video.currentTime=1;
+    f.player.subtitlePlacement=null; vi.advanceTimersByTime(110);
+    f.send(4100,4300,'while waiting');
+    f.player.subtitlePlacement={token:{},zeroSeconds:-1.99}; vi.advanceTimersByTime(110);
+    expect([...f.current().cues].map(c=>c.text).sort()).toEqual(['future','spanning','while waiting']);
+    expect([...f.current().cues].find(c=>c.text==='spanning')?.startTime).toBeCloseTo(.41);
+  } finally {f.ctl.dispose();}
 });

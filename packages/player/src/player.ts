@@ -4344,7 +4344,10 @@ export class MoqtPlayer {
   }
 
   private emitQualityEvent<K extends 'quality_switching' | 'quality_switched' | 'quality_switch_failed'>(event: K, data: PlayerEventMap[K]): void {
-    try { this.emitter.emitIsolated(event, data); }
+    try {
+      if (event === 'quality_switched' && this._catalogState) this.refreshEventTimelines(this._catalogState);
+      this.emitter.emitIsolated(event, data);
+    }
     catch (error) {
       try { this.log.warn('Quality observer failed for %s: %s', event, error instanceof Error ? error.message : String(error)); }
       catch { /* An observer cannot revoke completed playback state. */ }
@@ -5660,6 +5663,7 @@ export class MoqtPlayer {
           this.emitter.emit('event_timeline', {
             type: 'event_timeline',
             trackKey: key,
+            groupId: BigInt(obj.groupId),
             ...(header === undefined ? {} : { header }),
             trackName,
             eventType,
@@ -15341,7 +15345,12 @@ export class MoqtPlayer {
     if (!conn || !this.subscriptionManager) return;
     const live = () => this.connection === conn && this._catalogState === catalog
       && this.catalogPlaybackEpoch === epoch && !this._destroyed && !this.isTerminalState();
-    const selected = [this.subscribedTrack('video'), this.subscribedTrack('audio')];
+    // During a switch the current and staged subscriptions can both consume
+    // associated events (including SAP). Retire only after their owner leaves.
+    const selected = [...this.activeSubscriptions.values()].flatMap(sub =>
+      sub.mediaType === 'video' || sub.mediaType === 'audio'
+        ? [this.catalogTrackFor(sub.trackName, sub.namespace ?? namespaceFields(this.config.namespace), sub.mediaType)]
+        : []);
     const accompanies = this.dependsOnSelected(catalog, selected);
     const keys = new Set(catalog.tracks.filter(t => t.packaging === 'eventtimeline' && accompanies(t)).map(t => this.initKey(t)));
     for (const [id, sub] of this.activeSubscriptions) {
@@ -15401,7 +15410,10 @@ export class MoqtPlayer {
       if (catalog.msfDraft !== 'draft-02')
         return track.depends?.some(name => selectedIdentities.has(this.initKey(track, name as string))) === true;
       try { return resolveTrackDependencies(track, catalog.tracks, catalog).some(t => selectedIdentities.has(this.initKey(t))); }
-      catch { return false; } // Unresolved or ambiguous dependencies cannot select this track.
+      catch (error) {
+        if (track.packaging === 'eventtimeline' && track.eventType === WEBVTT_EVENT_TYPE) return false;
+        throw error;
+      }
     };
   }
 

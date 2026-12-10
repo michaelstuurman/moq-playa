@@ -7,6 +7,9 @@ import { DeliveryLagDetector } from '@openmoq/playback';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { audioPeer, identity } from '../test-support/audio-selection.js';
 import { MoqtPlayer } from './player.js';
+import { SubtitleControl } from '../../browser/src/subtitles.js';
+import { subtitleElements } from '../../browser/test-support/subtitle-elements.js';
+import { WEBVTT_EVENT_TYPE } from './webvtt.js';
 import type { MediaSourceLike } from './interfaces.js';
 import type { PlayerError } from './errors.js';
 
@@ -14,7 +17,7 @@ const namespace = ['live', 'cmaf-trend'];
 const refs = { catalog: {namespace, name:'catalog'}, high: {namespace, name:'video-high'}, low: {namespace, name:'video-low'} };
 const scale = 90_000n, origin = 9_000_000n, step = 40_000;
 
-async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint } = {}) {
+async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint; subtitles?: boolean } = {}) {
   const wire = audioPeer(options.draft ?? 18), errors: PlayerError[] = [], appends: Array<{name:string|undefined; dts:bigint}> = [];
   const published = new Map<string,{group:bigint;object:bigint}>();
   wire.server.setLargestLocationProvider(id => {
@@ -33,16 +36,19 @@ async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: 
       fed=true;appendEffect?.();
       if(!firstFrame){firstFrame=true;source.onFirstFrame?.();}
     },
+    getTimestampOffset: () => 0,
     getBufferAheadUs(){return fed ? buffer : null;},
     reset(){},endOfStream(){},destroy(){},mediaElement:null,
     onFirstFrame:null,onError:null,onStall:null,
   };
   const catalog = new TextEncoder().encode(JSON.stringify({version:'1',
     initDataList:[{id:'header',type:'inline',data:Buffer.from(init).toString('base64')}],
-    tracks:[{name:refs.high.name,bitrate:600_000},{name:refs.low.name,bitrate:150_000}].map(track=>({
+    tracks:[...[{name:refs.high.name,bitrate:600_000},{name:refs.low.name,bitrate:150_000}].map(track=>({
       ...track,namespace:namespace.join('/'),role:'video',packaging:'cmaf',codec:'avc1.640028',
       width:640,height:360,renderGroup:1,altGroup:7,isLive:!options.finite,initRef:'header',
-    }))}));
+    })), ...(options.subtitles ? [{name:'subtitles.op47',namespace:namespace.join('/'),role:'subtitle',
+      packaging:'eventtimeline',mimeType:'application/json',eventType:WEBVTT_EVENT_TYPE,lang:'nl',isLive:true,depends:[refs.high.name,refs.low.name]},
+      {name:'low-only',namespace:namespace.join('/'),role:'caption',packaging:'eventtimeline',mimeType:'application/json',eventType:WEBVTT_EVENT_TYPE,lang:'en',isLive:true,depends:[refs.low.name]}] : [])]}));
   const player = new MoqtPlayer({url:'https://cmaf-trend.invalid/moq',namespace,draftVersion:options.draft ?? 18,
     clock:{now:()=>now},catalogBootstrap:'subscribe',reconnectAttempts:0,
     connectionTimeoutMs:5000,cmafBootstrapTimeoutMs:0,livenessTimeoutMs:0,
@@ -262,4 +268,25 @@ describe('CMAF placement callback ownership', () => {
       await f.destroy();
     }
   });
+});
+
+it('keeps already-received captions across a source-paced switch with real MoQ and CMAF placement',async()=>{
+  const f=await fixture({subtitles:true,bufferUs:2_000_000});
+  const dom=subtitleElements(), ref={namespace,name:'subtitles.op47'};
+  const key=f.player.subtitleTracks[0]!.key;
+  const control=new SubtitleControl(dom.video as unknown as HTMLVideoElement,dom.menu as unknown as HTMLSelectElement,f.player,{key});
+  f.player.on('event_timeline', event=>control.receive(event));
+  try {
+    await f.feed(40); const before=f.player.subtitlePlacement!;
+    await f.wire.accept(ref,350n);
+    const start=Number(origin)*1000/Number(scale);
+    await f.wire.send(ref,new TextEncoder().encode(JSON.stringify([{m:start,data:{start,end:start+8000,text:'Blijft staan'}}])),1n);
+    control.update(); const track=dom.created[0]!.track;
+    expect([...track.cues].map(c=>c.text)).toEqual(['Blijft staan']);
+    await f.feed(50,i=>20_000+(i-40)*20_000); await f.commitLower();
+    expect(f.player.subtitlePlacement?.token).not.toBe(before.token);
+    control.update(); expect([...track.cues].map(c=>c.text)).toEqual(['Blijft staan']);
+    expect(f.wire.requests.filter(r=>r.name===ref.name)).toHaveLength(1);
+    expect(f.wire.requests.filter(r=>r.name==='low-only')).toHaveLength(1);
+  } finally { control.dispose(); await f.destroy(); vi.unstubAllGlobals(); }
 });
