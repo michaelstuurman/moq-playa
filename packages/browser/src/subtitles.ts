@@ -11,23 +11,28 @@ export class SubtitleControl {
   private installed = new Map<string, VTTCue>();
   private menuState = '';
   private timer: ReturnType<typeof setInterval> | undefined;
+  private disposed = false;
+  private readonly refresh = () => this.render();
   constructor(private readonly video: HTMLVideoElement, private readonly menu: HTMLSelectElement,
               private readonly player: Pick<MoqtPlayer, 'subtitleTracks' | 'subtitlePlacement'>) {
     menu.onchange = () => this.update();
+    video.addEventListener('seeking', this.refresh);
     this.timer = setInterval(() => { if(this.menu.value) this.render(); }, 100);
     this.update();
   }
   receive(event: PlayerEventMap['event_timeline']): void {
-    if (event.eventType !== WEBVTT_EVENT_TYPE || !event.trackKey) return;
+    if (this.disposed || event.eventType !== WEBVTT_EVENT_TYPE || !event.trackKey) return;
     let store = this.tracks.get(event.trackKey);
     if (!store) {
-      if (!this.player.subtitleTracks.some(t => t.key === event.trackKey) || this.tracks.size >= 16) return;
-      this.tracks.set(event.trackKey, store = new SubtitleCues());
+      const source = this.player.subtitleTracks.find(t => t.key === event.trackKey);
+      if (!source || this.tracks.size >= 16) return;
+      this.tracks.set(event.trackKey, store = new SubtitleCues(source.name === 'subtitles.op47'));
     }
     store.add(event.records);
     if(event.trackKey === this.active) this.render();
   }
   update(): void {
+    if (this.disposed) return;
     const choices = this.player.subtitleTracks;
     const signature = JSON.stringify(choices);
     if (signature !== this.menuState) {
@@ -51,18 +56,29 @@ export class SubtitleControl {
       if (selected) {
         const h = document.createElement('track');
         h.kind = 'subtitles'; h.label = this.menu.selectedOptions[0]?.text ?? selected.lang; h.srclang = selected.lang;
-        this.video.append(h); h.track.mode = 'showing'; this.element = h;
+        this.element = h;
+        h.onload = h.onerror = this.refresh;
+        this.video.append(h); h.track.mode = 'showing';
       }
     }
     this.render();
   }
   private clearCues(): void {
     const track = this.element?.track;
-    if (track) for (const cue of this.installed.values()) track.removeCue(cue);
+    if (track) for (const cue of this.installed.values()) {
+      if (cue.track === track) track.removeCue(cue);
+    }
     this.installed.clear();
   }
   private removeTrack(): void {
-    this.clearCues(); this.element?.remove(); this.element = null; this.token = null;
+    if (this.element) {
+      this.element.onload = this.element.onerror = null;
+      this.clearCues();
+      this.element.track.mode = 'disabled';
+      this.element.remove();
+      this.element = null;
+    }
+    this.token = null;
   }
   private render(): void {
     if (!this.element) return;
@@ -71,18 +87,36 @@ export class SubtitleControl {
       this.clearCues(); this.token = p?.token ?? null; this.zero = p?.zeroSeconds ?? NaN;
     }
     if (!p) return;
-    const keep = new Set<string>();
-    for (const s of this.tracks.get(this.active)?.entries ?? []) {
+    const track = this.element.track, store = this.tracks.get(this.active);
+    const now = this.video.currentTime;
+    const wanted = new Map<string, {start: number; end: number; text: string}>();
+    for (const s of store?.entries ?? []) {
       const start = Math.max(0, p.zeroSeconds+s.start/1000), end = p.zeroSeconds+s.end/1000;
-      if (end <= start) continue;
-      const key = JSON.stringify([s.start,s.end,s.text]); keep.add(key);
-      if (this.installed.has(key)) continue;
-      const cue = new VTTCue(start,end,s.text);
-      this.element.track.addCue(cue); this.installed.set(key,cue);
+      if (end <= start || end <= now) continue;
+      const key = JSON.stringify(store?.pageSnapshots ? [s.start,s.text] : [s.start,s.end,s.text]);
+      wanted.set(key, {start,end,text:s.text});
     }
-    for (const [k,v] of this.installed) if (!keep.has(k)) { this.element.track.removeCue(v); this.installed.delete(k); }
+    // Loading a native track can detach cues asynchronously. Check the browser's
+    // owner before removing or reusing one. A stale map entry cannot prove ownership.
+    for (const [k,cue] of this.installed) {
+      if (wanted.has(k) && cue.track === track) continue;
+      if (cue.track === track) track.removeCue(cue);
+      this.installed.delete(k);
+    }
+    for (const [k,s] of wanted) {
+      const existing = this.installed.get(k);
+      if (existing) {
+        if (existing.endTime !== s.end) existing.endTime = s.end;
+      } else {
+        const cue = new VTTCue(s.start,s.end,s.text);
+        track.addCue(cue); this.installed.set(k,cue);
+      }
+    }
   }
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.video.removeEventListener('seeking', this.refresh);
     clearInterval(this.timer); this.removeTrack(); this.tracks.clear(); this.menu.onchange = null;
     this.menu.replaceChildren(new Option('Subtitles off','')); this.menu.disabled = true;
   }
