@@ -1705,7 +1705,9 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     });
 
     const menu = videoEl.ownerDocument?.querySelector<HTMLSelectElement>('#subtitle-select');
-    const textControl = menu ? new SubtitleControl(videoEl, menu, p, subtitlePreference) : null;
+    const textControl = menu ? new SubtitleControl(videoEl, menu, p, subtitlePreference, {
+      pageSnapshotTracks: params.has('subtitlePageTrack') ? params.getAll('subtitlePageTrack').filter(Boolean) : undefined,
+    }) : null;
     if (textControl) transportAbort.signal.addEventListener('abort', () => textControl.dispose(), {once: true});
     on('event_timeline', event => textControl?.receive(event));
     on('catalog_received', (e) => {

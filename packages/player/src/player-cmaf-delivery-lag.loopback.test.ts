@@ -17,7 +17,7 @@ const namespace = ['live', 'cmaf-trend'];
 const refs = { catalog: {namespace, name:'catalog'}, high: {namespace, name:'video-high'}, low: {namespace, name:'video-low'} };
 const scale = 90_000n, origin = 9_000_000n, step = 40_000;
 
-async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint; subtitles?: boolean } = {}) {
+async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint; subtitles?: boolean; msf02?: boolean } = {}) {
   const wire = audioPeer(options.draft ?? 18), errors: PlayerError[] = [], appends: Array<{name:string|undefined; dts:bigint}> = [];
   const published = new Map<string,{group:bigint;object:bigint}>();
   wire.server.setLargestLocationProvider(id => {
@@ -41,7 +41,7 @@ async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: 
     reset(){},endOfStream(){},destroy(){},mediaElement:null,
     onFirstFrame:null,onError:null,onStall:null,
   };
-  const catalog = new TextEncoder().encode(JSON.stringify({version:'1',
+  const catalog = new TextEncoder().encode(JSON.stringify({version:options.msf02 ? 'draft-02' : '1',
     initDataList:[{id:'header',type:'inline',data:Buffer.from(init).toString('base64')}],
     tracks:[...[{name:refs.high.name,bitrate:600_000},{name:refs.low.name,bitrate:150_000}].map(track=>({
       ...track,namespace:namespace.join('/'),role:'video',packaging:'cmaf',codec:'avc1.640028',
@@ -289,4 +289,41 @@ it('keeps already-received captions across a source-paced switch with real MoQ a
     expect(f.wire.requests.filter(r=>r.name===ref.name)).toHaveLength(1);
     expect(f.wire.requests.filter(r=>r.name==='low-only')).toHaveLength(1);
   } finally { control.dispose(); await f.destroy(); vi.unstubAllGlobals(); }
+});
+
+it('announces a committed switch and follows valid events after a delta adds an unresolved event dependency', async () => {
+  const f=await fixture({draft:22,msf02:true,subtitles:true,bufferUs:2_000_000});
+  const switched: string[]=[], updated: string[][]=[];
+  f.player.on('catalog_updated', event=>updated.push(event.catalog.tracks.map(t=>t.name)));
+  f.player.on('quality_switched', event=>switched.push(event.toTrackName));
+  try {
+    await f.feed(40);
+    const track = {namespace:namespace.join('/'), packaging:'eventtimeline',mimeType:'application/json',isLive:true,eventType:'urn:example:markers'};
+    const tracks = [{...track,name:'orphan',depends:['absent']}, {...track,name:'low-events',depends:[refs.low.name]}];
+    await f.wire.send(refs.catalog,new TextEncoder().encode(JSON.stringify({generatedAt:1,deltaUpdate:[{op:'add',tracks}]})),1n,1n);
+    // MSF-02 validates the whole delta atomically. The old catalog remains authoritative.
+    await f.feed(50,i=>20_000+(i-40)*20_000); await f.commitLower();
+    expect(switched).toEqual([refs.low.name]);
+    expect(f.wire.requests.filter(r=>r.name==='orphan')).toHaveLength(0);
+    expect(f.wire.requests.filter(r=>r.name==='low-events')).toHaveLength(0);
+    expect(f.wire.requests.filter(r=>r.name==='low-only')).toHaveLength(1);
+    expect(updated.flat()).not.toContain('orphan');
+    await f.wire.send(refs.catalog,new TextEncoder().encode(JSON.stringify({generatedAt:2,deltaUpdate:[{op:'add',tracks:[tracks[1]]}]})),1n,2n);
+    expect(updated.at(-1)).toContain('low-events');
+    expect(f.wire.requests.filter(r=>r.name==='low-events')).toHaveLength(1);
+    expect(f.errors.every(e=>e.severity!=='fatal')).toBe(true);
+  } finally { await f.destroy(); }
+});
+
+it('still notifies observers when auxiliary timeline maintenance fails during a committed switch', async () => {
+  const f=await fixture({bufferUs:2_000_000});
+  const switched: string[]=[];
+  f.player.on('quality_switched', event=>switched.push(event.toTrackName));
+  try {
+    await f.feed(40); await f.feed(50,i=>20_000+(i-40)*20_000);
+    const refresh=vi.spyOn(f.player as unknown as {refreshEventTimelines():void}, 'refreshEventTimelines')
+      .mockImplementationOnce(()=>{throw new Error('test timeline unavailable');});
+    await f.commitLower();
+    expect(refresh).toHaveBeenCalled(); expect(switched).toEqual([refs.low.name]);
+  } finally { await f.destroy(); }
 });

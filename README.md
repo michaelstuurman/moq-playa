@@ -571,6 +571,8 @@ Do not use a fixed sleep. If `onClose` fires before acceptance, treat the operat
 
 Both player examples offer a separate subtitle menu for CMAF video. To add it to an embedded player, call `player.attachSubtitleMenu(selectElement)` on a `Player` from `@openmoq/playa`. The viewer selects a language or turns subtitles off. Destroying the player removes the native text track.
 
+By default, the player joins consecutive snapshots on `subtitles.op47`. To use another track name, pass `{ pageSnapshotTracks: ['teletext.888'] }` as the second argument to `attachSubtitleMenu`. The full example also accepts a repeated `subtitlePageTrack` query parameter. An empty list disables joining. Other WebVTT tracks retain independent, possibly overlapping cues. Late fragments can extend an active page in place. If no fragment covers the current video time, the player leaves the picture clear.
+
 The [WebVTT/MSF proposal](https://www.ietf.org/archive/id/draft-wilaw-moq-webvtt-msf-00.html) defines the cue payload. The player accepts the MSF-02 media-time index and projects each cue using the actual video placement. This implementation supports plain text. Region and style initializers are not rendered.
 
 ## Running the Examples

@@ -4344,8 +4344,13 @@ export class MoqtPlayer {
   }
 
   private emitQualityEvent<K extends 'quality_switching' | 'quality_switched' | 'quality_switch_failed'>(event: K, data: PlayerEventMap[K]): void {
+    if (event === 'quality_switched' && this._catalogState) {
+      try { this.refreshEventTimelines(this._catalogState); }
+      catch (error) {
+        this.log.warn('Event timeline refresh failed after a quality switch: %s', error instanceof Error ? error.message : String(error));
+      }
+    }
     try {
-      if (event === 'quality_switched' && this._catalogState) this.refreshEventTimelines(this._catalogState);
       this.emitter.emitIsolated(event, data);
     }
     catch (error) {
@@ -15352,13 +15357,21 @@ export class MoqtPlayer {
         ? [this.catalogTrackFor(sub.trackName, sub.namespace ?? namespaceFields(this.config.namespace), sub.mediaType)]
         : []);
     const accompanies = this.dependsOnSelected(catalog, selected);
-    const keys = new Set(catalog.tracks.filter(t => t.packaging === 'eventtimeline' && accompanies(t)).map(t => this.initKey(t)));
+    const events = catalog.tracks.filter(t => {
+      if (t.packaging !== 'eventtimeline') return false;
+      try { return accompanies(t); }
+      catch (error) {
+        this.log.warn('Skipping event timeline "%s": %s', t.name, error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    });
+    const keys = new Set(events.map(t => this.initKey(t)));
     for (const [id, sub] of this.activeSubscriptions) {
       if (sub.mediaType !== 'eventtimeline' || !sub.namespace || keys.has(identityKey(sub.namespace, sub.trackName))) continue;
       this.retireMediaSubscription(id, conn);
       void conn.unsubscribe(varint(id)).catch(() => {});
     }
-    void this.subscribeEventTimelines(catalog, selected, buildSubscribeOptions(this.config), live).catch(err => {
+    void this.subscribeEventTimelines(catalog, selected, buildSubscribeOptions(this.config), live, events).catch(err => {
       if (live()) this.log.warn('Event timeline subscription failed: %s', err instanceof Error ? err.message : String(err));
     });
   }
@@ -15366,9 +15379,9 @@ export class MoqtPlayer {
   /** Subscribe the JSON event timelines that accompany the selected media, including
    * WebVTT and CMSF SAP. These subscriptions, like their aliases, belong to one connection. */
   private async subscribeEventTimelines(catalog: CatalogState, selected: ReadonlyArray<CatalogTrack | undefined>,
-    subscribeOptions: unknown, live: () => boolean): Promise<void> {
+    subscribeOptions: unknown, live: () => boolean, matching?: readonly CatalogTrack[]): Promise<void> {
     const dependsOnSelected = this.dependsOnSelected(catalog, selected);
-    const eventTimelineTracks = catalog.tracks.filter(
+    const eventTimelineTracks = matching ?? catalog.tracks.filter(
       (t: CatalogTrack) =>
         t.packaging === 'eventtimeline' &&
         dependsOnSelected(t),

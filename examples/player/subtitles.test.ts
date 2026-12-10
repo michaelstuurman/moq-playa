@@ -5,17 +5,17 @@ import { SubtitleControl } from './subtitles.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
-function fixture(name = 'subtitles.op47') {
+function fixture(name = 'subtitles.op47', pageSnapshotTracks?: readonly string[]) {
   vi.useFakeTimers();
   const {created, video, menu} = subtitleElements();
   const player = { subtitleTracks: [{key: 'one', name, lang: 'nl'}],
     subtitlePlacement: { token: {}, zeroSeconds: -2 } as {token: object; zeroSeconds: number} | null };
   const pref = { key: '' };
-  const make = () => new SubtitleControl(video as unknown as HTMLVideoElement, menu as unknown as HTMLSelectElement, player, pref);
+  const make = () => new SubtitleControl(video as unknown as HTMLVideoElement, menu as unknown as HTMLSelectElement, player, pref, {pageSnapshotTracks});
   const ctl = make();
   const select = (on: boolean) => { menu.value = on ? 'one' : ''; menu.selectedOptions = [menu.options[on ? 1 : 0]!]; menu.onchange!(); };
-  const send = (start: number, end: number, text: string) => ctl.receive({ type:'event_timeline', eventType:WEBVTT_EVENT_TYPE,
-    trackKey:'one', trackName:name, records:[{index:{m:start},data:{start,end,text}}] });
+  const send = (start: number, end: number, text: string, groupId?: bigint) => ctl.receive({ type:'event_timeline', eventType:WEBVTT_EVENT_TYPE,
+    trackKey:'one', trackName:name, ...(groupId===undefined ? {} : {groupId}), records:[{index:{m:start},data:{start,end,text}}] });
   return { created, select, send, make, video, player, ctl, menu, current: () => created.at(-1)!.track };
 }
 
@@ -118,4 +118,43 @@ it.each(['subtitles.op47','ordinary'])('retains a spanning and a future cue acro
     expect([...f.current().cues].map(c=>c.text).sort()).toEqual(['future','spanning','while waiting']);
     expect([...f.current().cues].find(c=>c.text==='spanning')?.startTime).toBeCloseTo(.41);
   } finally {f.ctl.dispose();}
+});
+
+it('accepts two publisher restarts inside the retained page times with decreasing group numbers', () => {
+  const f = fixture();
+  try {
+    f.select(true);
+    for (let i=0; i<256; i++) f.send(3000+i*200, 3100+i*200, String(i), BigInt(100+i));
+    for (const [zero, group, text] of [[-1, 7n, 'first'], [0, 1n, 'second']] as const) {
+      f.player.subtitlePlacement = null;
+      f.send(3200, 3300, text, group);
+      expect(f.current().cues.size).toBe(0);
+      f.player.subtitlePlacement = {token:{}, zeroSeconds:zero};
+      f.ctl.update();
+      expect([...f.current().cues]).toMatchObject([{text, startTime:3.2+zero}]);
+    }
+  } finally { f.ctl.dispose(); }
+});
+
+it('keeps the active native cue when an earlier fragment completes a renamed page', () => {
+  const f = fixture('teletext.888', ['teletext.888']);
+  try {
+    f.select(true); f.video.currentTime=1.3;
+    f.send(3200,3500,'pagina'); const active = [...f.current().cues][0]!;
+    f.send(3600,3900,'pagina');
+    f.send(3000,3200,'pagina');
+    expect([...f.current().cues]).toContain(active);
+    expect(active.startTime).toBe(1);
+    f.send(3500,3600,'pagina');
+    expect([...f.current().cues]).toEqual([active]);
+    expect(active.endTime).toBeCloseTo(1.9);
+  } finally { f.ctl.dispose(); }
+});
+
+it('can disable whole-page interpretation for a track with the conventional name', () => {
+  const f = fixture('subtitles.op47', []);
+  try {
+    f.select(true); f.send(3000,3400,'first'); f.send(3100,3500,'second');
+    expect([...f.current().cues].map(c=>c.text)).toEqual(['first','second']);
+  } finally { f.ctl.dispose(); }
 });

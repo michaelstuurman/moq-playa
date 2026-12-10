@@ -48,7 +48,7 @@ import {
   WebAudioOutput,
   MseMediaSource,
   CmafAssembler,
-  SubtitleControl,
+  SubtitleControl, type SubtitleControlOptions,
   createWebTransport,
 } from '@openmoq/browser';
 
@@ -239,13 +239,13 @@ export class Player {
 
   /** Bind a caller-owned language selector to native subtitles on the CMAF video.
    * Subtitles start off. Binding another menu or destroying the player detaches it. */
-  attachSubtitleMenu(menu: HTMLSelectElement): () => void {
+  attachSubtitleMenu(menu: HTMLSelectElement, options?: SubtitleControlOptions): () => void {
     this.releaseSubtitleMenu?.();
     if (!this.videoElement || this.presentationRetired) {
       menu.disabled = true;
       return () => {};
     }
-    const control = new SubtitleControl(this.videoElement, menu, this.engine);
+    const control = new SubtitleControl(this.videoElement, menu, this.engine, undefined, options);
     const update = () => control.update();
     const remove = [
       this.engine.on('event_timeline', event => control.receive(event)),

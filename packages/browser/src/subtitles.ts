@@ -1,5 +1,10 @@
 import { SubtitleCues, WEBVTT_EVENT_TYPE, type MoqtPlayer, type PlayerEventMap } from '@openmoq/player';
 
+export interface SubtitleControlOptions {
+  /** Tracks carrying snapshots of a whole page. An empty list disables joining. */
+  pageSnapshotTracks?: readonly string[] | undefined;
+}
+
 /** A native, removable text track, so the browser schedules cues on video time
  * and preserves them in fullscreen. One controller owns one playback session. */
 export class SubtitleControl {
@@ -16,7 +21,8 @@ export class SubtitleControl {
   private readonly refresh = () => this.render();
   constructor(private readonly video: HTMLVideoElement, private readonly menu: HTMLSelectElement,
               private readonly player: Pick<MoqtPlayer, 'subtitleTracks' | 'subtitlePlacement'>,
-              private readonly preference: {key: string} = {key: ''}) {
+              private readonly preference: {key: string} = {key: ''},
+              private readonly options: SubtitleControlOptions = {}) {
     menu.onchange = () => { this.preference.key = this.menu.value; this.update(); };
     video.addEventListener('seeking', this.refresh);
     this.timer = setInterval(() => { if(this.menu.value) this.render(); }, 100);
@@ -29,7 +35,7 @@ export class SubtitleControl {
     if (!store) {
       const source = this.player.subtitleTracks.find(t => t.key === event.trackKey);
       if (!source || stores.size >= 16) return;
-      stores.set(event.trackKey, store = new SubtitleCues(source.name === 'subtitles.op47'));
+      stores.set(event.trackKey, store = new SubtitleCues((this.options.pageSnapshotTracks ?? ['subtitles.op47']).includes(source.name)));
     }
     store.add(event.records, event.groupId);
     if(event.trackKey === this.active) this.render();
@@ -119,6 +125,22 @@ export class SubtitleControl {
     }
     // Loading a native track can detach cues asynchronously. Check the browser's
     // owner before removing or reusing one. A stale map entry cannot prove ownership.
+    if (store?.pageSnapshots) {
+      // A late prefix or middle fragment can join several previously separate
+      // intervals. Prefer the cue already on screen even if another key matches.
+      for (const [key, s] of wanted) {
+        const match = this.installed.get(key);
+        if (match?.track === track && (match.startTime <= now && now < match.endTime ||
+            !(s.start <= now && now < s.end))) continue;
+        const candidates = [...this.installed].filter(([, c]) => c.track === track &&
+          c.text === s.text && c.startTime < s.end && s.start < c.endTime);
+        const owner = candidates.find(([, c]) => c.startTime <= now && now < c.endTime) ?? candidates[0];
+        if (!owner || owner[0] === key) continue;
+        if (match?.track === track) track.removeCue(match);
+        this.installed.delete(owner[0]);
+        this.installed.set(key, owner[1]);
+      }
+    }
     for (const [k,cue] of this.installed) {
       if (wanted.has(k) && cue.track === track) continue;
       if (cue.track === track) track.removeCue(cue);
@@ -127,6 +149,7 @@ export class SubtitleControl {
     for (const [k,s] of wanted) {
       const existing = this.installed.get(k);
       if (existing) {
+        if (existing.startTime !== s.start) existing.startTime = s.start;
         if (existing.endTime !== s.end) existing.endTime = s.end;
       } else {
         const cue = new VTTCue(s.start,s.end,s.text);
