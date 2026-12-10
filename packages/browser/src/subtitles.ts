@@ -13,6 +13,7 @@ export class SubtitleControl {
   private active = '';
   private zero = NaN;
   private pending = new Map<string, SubtitleCues>();
+  private publication: object | undefined;
   private lastPlacement: { token: object; zeroSeconds: number } | null = null;
   private installed = new Map<string, VTTCue>();
   private menuState = '';
@@ -20,7 +21,7 @@ export class SubtitleControl {
   private disposed = false;
   private readonly refresh = () => this.render();
   constructor(private readonly video: HTMLVideoElement, private readonly menu: HTMLSelectElement,
-              private readonly player: Pick<MoqtPlayer, 'subtitleTracks' | 'subtitlePlacement'>,
+              private readonly player: Pick<MoqtPlayer, 'subtitleTracks' | 'subtitlePlacement'> & Partial<Pick<MoqtPlayer, 'subtitleGeneration'>>,
               private readonly preference: {key: string} = {key: ''},
               private readonly options: SubtitleControlOptions = {}) {
     menu.onchange = () => { this.preference.key = this.menu.value; this.update(); };
@@ -90,6 +91,11 @@ export class SubtitleControl {
     }
   }
   private checkPlacement() {
+    const publication = this.player.subtitleGeneration;
+    if (this.publication !== publication) {
+      this.publication = publication;
+      this.tracks.clear(); this.pending.clear(); this.clearCues(); this.lastPlacement = null;
+    }
     const p = this.player.subtitlePlacement;
     if (!p) return null;
     // A track switch or a new init invalidates the append proof, even when

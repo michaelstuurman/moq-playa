@@ -252,3 +252,17 @@ Important:
 - `nalLengthSize: 4` means AVCC samples use a 4-byte NAL length prefix
 - it does **not** mean the SPS/PPS data is 4 bytes total
 - in this example, the SPS is 24 bytes and the PPS is 4 bytes
+
+## Recovery after a publisher returns
+
+When publisher discovery is enabled, the player pairs a namespace withdrawal with a return on the same connection. It finishes cancelling an open catalog request before starting a fresh baseline. A catalog request already waiting for its first snapshot can supply that baseline. This applies to live MSF-01 and MSF-02 catalogs. A publisher can use fresh track aliases immediately. The transport guard still rejects reuse of an alias while old streams for it may arrive.
+
+Once the snapshot arrives, the player keeps surviving subscriptions and requests missing media and associated timelines. If the selected track has disappeared, it runs startup selection against the new catalog. A paused viewer stays paused and repairs delivery on resume. The example's 30-second no-media watchdog and its reconnect backoff remain in effect.
+
+The local regression tests use two in-memory MoQ endpoints. Run them with the following command.
+
+```sh
+pnpm test --project standard packages/player/src/player-return-catalog.loopback.test.ts packages/player/src/player-return-recovery.loopback.test.ts examples/player/startup-refusal-sdk.loopback.test.ts
+```
+
+The tests check requests at both endpoints, CMAF delivery, subtitle placement, and the example player's reconnect timer. They use simulated media output. A physical acceptance run measures when a browser actually displays fresh frames after the publisher restarts.

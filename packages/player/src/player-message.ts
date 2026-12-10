@@ -90,7 +90,7 @@ export interface ControlMessageContext {
   /** Staged recovery: PUBLISH_DONE for the CANDIDATE subscription. */
   onRecoveryCatalogPublishDone?: (reqId: bigint, statusCode: bigint) => boolean;
   /** Staged recovery: REQUEST_ERROR for the CANDIDATE subscription. */
-  onRecoveryCatalogRequestError?: (reqId: bigint) => boolean;
+  onRecoveryCatalogRequestError?: (reqId: bigint, code: bigint, retryInterval?: bigint) => boolean;
   /** Catalog bootstrap: FETCH_OK for the bootstrap fetch. */
   onCatalogBootstrapFetchOk?: (requestId: bigint, endLocation: { group: bigint; object: bigint }, endOfTrack: boolean) => void;
   /** Catalog bootstrap: REQUEST_ERROR for the bootstrap fetch. */
@@ -322,7 +322,7 @@ export function handleControlMessage(
 
       // Staged recovery candidate SUBSCRIBE refused → candidate fails
       // (transaction-local; the active catalog is untouched).
-      if (ctx.onRecoveryCatalogRequestError?.(errReqId)) {
+      if (ctx.onRecoveryCatalogRequestError?.(errReqId, msg.errorCode, msg.retryInterval)) {
         break;
       }
 

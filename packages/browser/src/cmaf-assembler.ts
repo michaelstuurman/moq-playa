@@ -420,6 +420,26 @@ export class CmafAssembler {
     this.clearPending(mediaType);
   }
 
+  /** The publisher restarted this input. Its Group and decode clocks may
+   * start over. Keep the output end and the other input's clock: the first
+   * new fragment will be placed against those same continuity anchors. */
+  restartTrack(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): void {
+    this.selectTrack(mediaType, trackName, sourceKey);
+    const placement = this.placementState(mediaType);
+    placement.map = null;
+    this.invalidatePlacement(placement);
+    if (mediaType === 'video') {
+      this.videoEpoch = null; this.videoTrackIdentity = null; this.lastVideoBmd = null;
+      this.highestVideoGroupId = this.videoEpochGroupFloor = null;
+      this.videoEpochHasKnownTimescale = false;
+    } else {
+      this.audioEpoch = null; this.audioTrackIdentity = null; this.lastAudioBmd = null;
+      this.highestAudioGroupId = this.audioEpochGroupFloor = null;
+      this.audioPresentationOffsetUs = null; this.audioPresentationMappingWitness = null;
+      this.audioMappingReplaced = false;
+    }
+  }
+
   /**
    * Map replacement audio into the retained audio reference domain before
    * rebasing. The engine owns the application-supplied relationship and changes

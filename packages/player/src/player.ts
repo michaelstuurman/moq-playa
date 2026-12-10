@@ -661,6 +661,11 @@ interface CandidatePrep extends PreparedMediaSelection {
  * that crosses owners and aborts unrelated media.
  */
 interface CatalogSlots {
+  /** A verified return owns at most one retirement and candidate on this session. */
+  publisherRefresh: boolean;
+  publisherCatalogRefusal: { conn: MoqtConnection; code: bigint; interval: bigint; atMs: number } | null;
+  /** A paused player adopts metadata but defers output work until play(). */
+  deferredPublisherCatalog: CatalogState | null;
   /** Pending catalog-subscribe retry timer; null when none is pending. */
   catalogSubscribeRetryTimer: ReturnType<typeof setTimeout> | null;
   /**
@@ -764,6 +769,9 @@ interface CatalogSlots {
 /** A holder for a fresh retrieval, every slot at its initial value. */
 function createCatalogSlots(): CatalogSlots {
   return {
+    publisherRefresh: false,
+    publisherCatalogRefusal: null,
+    deferredPublisherCatalog: null,
     catalogSubscribeRetryTimer: null,
     candidateFetchStreams: new Map(),
     catalogBootstrapCoord: null,
@@ -1568,8 +1576,10 @@ export class MoqtPlayer {
   }
 
   private publisherRecoveryTracks() {
-    const tracks = this.collectLivenessTracks().map(track => ({ ...track,
-      namespace: this.activeSubscriptions.get(track.requestId)!.namespace ?? namespaceFields(this.config.namespace) }));
+    const tracks = this.collectLivenessTracks().flatMap(track => {
+      const sub = this.activeSubscriptions.get(track.requestId);
+      return sub ? [{ ...track, namespace: sub.namespace ?? namespaceFields(this.config.namespace) }] : [];
+    });
     for (const restart of this.livenessRestarts.values()) {
       if (restart.announced && restart.connection === this.connection && restart.ownsOutput()
           && !tracks.some(t => t.mediaType === restart.mediaType && t.trackName === restart.trackName
@@ -1611,10 +1621,75 @@ export class MoqtPlayer {
     }
     const silent = watch.withdrawn.get(key);
     watch.withdrawn.delete(key); // Consume before dispatch: at most one replacement per announcement.
+    // Only a withdrawal followed by a return on this watch proves a new
+    // publication. Bootstrap, injected catalogs and child namespaces keep
+    // their existing discovery policy.
+    if (silent && !this.config.catalog && this.catalogSlots.catalogReceived && this._catalogState
+        && sameNamespaceFields(fields, namespaceFields(this.config.namespace))
+        && !this.hasCallerRange() && !this.seekPosition && !this.seekIsPreparing()
+        && (['video', 'audio'] as const).some(role => {
+          const selected = this._selection[role];
+          const track = selected ? this.catalogTrackFor(selected.name, selected.namespaceFields, role)
+            : role === 'video' ? this.qualityController?.currentVideoTrack : this.qualityController?.currentAudioTrack;
+          return track?.isLive;
+        })) {
+      await this.refreshReturnedPublisher(conn);
+      return;
+    }
     for (const track of this.publisherRecoveryTracks()) {
       if (silent?.has(track.trackName) && sameNamespaceFields(track.namespace, fields))
         void this.handleTrackStarvation(track, 0, 0, fields);
     }
+  }
+
+  private async refreshReturnedPublisher(conn: MoqtConnection): Promise<void> {
+    const slots = this.catalogSlots, gen = this.bootstrapGeneration;
+    const refusal = slots.publisherCatalogRefusal;
+    if (refusal?.conn === conn && (refusal.interval === 0n ? refusal.code !== BigInt(RequestError.DOES_NOT_EXIST)
+        : BigInt(Math.max(0, Math.floor(performance.now() - refusal.atMs))) < refusal.interval - 1n)) return;
+    slots.publisherCatalogRefusal = null;
+    const candidate = slots.catalogRecovery;
+    // A candidate that has already seen data from the previous publication
+    // cannot supply a fresh baseline by getting its SUBSCRIBE_OK later.
+    const stale = candidate && (candidate.readyState !== null || candidate.parked.length > 0
+      || (candidate.reqId !== null && !conn.session.getSubscription(candidate.reqId)));
+    if (!stale && slots.publisherRefresh) return;
+    if (stale) this.retireCatalogRecovery(false);
+    slots.publisherRefresh = true;
+    if (candidate && !stale) return; // Its first snapshot still has a single owner.
+
+    const current = () => slots === this.catalogSlots && slots.publisherRefresh && gen === this.bootstrapGeneration
+      && !this._destroyed && !this.isTerminalState() && this.mediaRecoveryOwnsConnection(conn);
+    const old = stale ? candidate.reqId : slots.catalogRequestId;
+    const routed = (stale ? candidate.alias : slots.catalogTrackAlias) !== null;
+    if (old !== null) {
+      // Unroute before the await so late objects and drain callbacks cannot
+      // mutate the new publication. Await the actual request cancellation
+      // before allowing another catalog SUBSCRIBE onto this connection.
+      this.retireCatalogAliasRoute();
+      slots.catalogRequestId = null;
+      slots.catalogBootstrapCoord?.abort();
+      slots.catalogBootstrapCoord = null;
+      slots.legacyCatalogTerminal = null;
+      this.settleParkedOwnership(old, null, conn);
+      // A terminal request can be absent from the session yet still own an
+      // adapter drain. Release it too, before a publisher reuses its alias.
+      if (routed || conn.session.getSubscription(old)) {
+        try { await conn.unsubscribe(old); }
+        catch (error) {
+          if (!current()) return;
+          if (conn.session.getSubscription(old)) {
+            slots.catalogRequestId = old;
+            slots.publisherRefresh = false;
+            this.watchMissingPublisherOutputs(conn);
+            this.emitError(createPlayerError('degraded', 'catalog', PlayerErrorCode.CATALOG_DELTA_ERROR,
+              `Could not retire the previous catalog subscription: ${String(error)}`));
+            return;
+          }
+        }
+      }
+    }
+    if (current()) this.beginCatalogRecovery(conn, true);
   }
 
   /** The media source's permission to cross the hole a live restart leaves, held for one switch. */
@@ -2590,6 +2665,10 @@ export class MoqtPlayer {
       .map(t => ({key: this.initKey(t), name: t.name, lang: t.lang ?? 'und', ...(t.label ? {label: t.label} : {})}));
   }
 
+  private subtitlePublication: object = {};
+  /** Captions from different publications may reuse timestamps, page and Group numbers. */
+  get subtitleGeneration(): object { return this.subtitlePublication; }
+
   /** Source PTS zero on the current MSE video element, including both assembler
    * rebasing and SourceBuffer.timestampOffset. Unproven placement stays null. */
   get subtitlePlacement(): { token: object; zeroSeconds: number } | null {
@@ -2721,10 +2800,21 @@ export class MoqtPlayer {
   private catalogReselection: { cancel(): void } | null = null;
   private configuredCatalogKeys = new Set<string>();
   private catalogPlaybackEpoch = {};
+  private cmafReturnWaitingForVideo: { conn: MoqtConnection; epoch: object } | null = null;
 
   /** MSF-02 §5.2.4 updates replace the playing declaration, not its old decoder. */
-  private adoptUpdatedCatalog(state: CatalogState): void {
+  private adoptUpdatedCatalog(state: CatalogState, publisherReturn = false): void {
     const previous = this._catalogState;
+    if (publisherReturn || this.catalogSlots.deferredPublisherCatalog) {
+      if (this.state === PlayerState.PAUSED) {
+        this._catalogState = state;
+        this.catalogSlots.deferredPublisherCatalog = state;
+        return;
+      }
+      this.catalogSlots.deferredPublisherCatalog = null;
+      this.reconcileReturnedPublisher(state);
+      return;
+    }
     const initChanges: Array<{ mediaType: 'video' | 'audio'; trackName: string; codec: string; init: Uint8Array; fromGroup: bigint | null }> = [];
     const changed = previous?.msfDraft === 'draft-02' && state.msfDraft === 'draft-02'
       && [...new Set([...this.configuredCatalogKeys, ...(['video', 'audio'] as const).flatMap(role => {
@@ -2792,8 +2882,76 @@ export class MoqtPlayer {
     if (!rebuild) this.refreshEventTimelines(state);
   }
 
-  /** Rebuild playback for a changed catalog on the same session (MSF-02). */
-  private startCatalogReselection(): void {
+  private returnTrackOwned(conn: MoqtConnection, fields: readonly string[], name: string): boolean {
+    const key = identityKey(fields, name);
+    if (this.connection !== conn) return false;
+    if ([...this.activeSubscriptions.values()].some(sub =>
+      (sub.trackAlias === null || !this.supersededRouting?.aliases.has(sub.trackAlias))
+      && identityKey(sub.namespace ?? namespaceFields(this.config.namespace), sub.trackName) === key)) return true;
+    return [...this.livenessRestarts.values()].some(restart => restart.connection === conn && !restart.cancelled
+      && restart.ownsOutput() && (restart.active || restart.refusal !== null)
+      && identityKey(restart.namespace, restart.trackName) === key);
+  }
+
+  private watchMissingPublisherOutputs(conn: MoqtConnection): void {
+    if (!this.mediaRecoveryOwnsConnection(conn)) return;
+    for (const mediaType of ['video', 'audio'] as const) {
+      const id = this._selection[mediaType];
+      if (!id || !this.catalogTrackFor(id.name, id.namespaceFields, mediaType)?.isLive
+          || this.returnTrackOwned(conn, id.namespaceFields, id.name)) continue;
+      const requestId = mediaType === 'video' ? -1n : -2n;
+      void this.handleTrackStarvation({ mediaType, trackName: id.name, requestId, trackAlias: requestId },
+        0, 0, undefined, id.namespaceFields);
+    }
+  }
+
+  /** A new baseline is independently decodable, even when its bytes are
+   * identical. Check wire ownership before deciding which outputs need it. */
+  private reconcileReturnedPublisher(state: CatalogState): void {
+    const conn = this.connection;
+    if (!this.mediaRecoveryOwnsConnection(conn)) return;
+    this._catalogState = state;
+    const sw = this.pendingVideoSwitch;
+    if (sw) {
+      // The switch owns both its pending request and a possible rollback.
+      // Re-read the committed selection only once that decision is final.
+      const settled = () => {
+        if (this._catalogState === state && this.mediaRecoveryOwnsConnection(conn) && !this._destroyed && !this.isTerminalState())
+          this.adoptUpdatedCatalog(state, true);
+      };
+      void sw.done.then(settled, settled);
+      return;
+    }
+    for (const [id, sub] of this.activeSubscriptions) {
+      if (sub.trackAlias !== null && this.supersededRouting?.aliases.has(sub.trackAlias)) continue;
+      const wire = conn.session.getSubscription(id);
+      // A pre-send registration can precede the SDK's own registration.
+      const pending = !wire && sub.trackAlias === null && this.pendingMediaSubs.has(id);
+      const declared = this.catalogTrackFor(sub.trackName, sub.namespace ?? namespaceFields(this.config.namespace));
+      if (((wire && !wire.isTerminated) || pending) && !this.terminalMediaSubscriptions.has(sub)
+          && declared && this.catalogTrackAllowed(declared, state)) continue;
+      this.retireMediaSubscription(id, conn);
+      if (wire && !wire.isTerminated) void conn.unsubscribe(id).catch(() => {});
+    }
+    const ownedMedia = state.tracks.some(t => (t.role === 'audio' || t.role === 'video')
+      && this.returnTrackOwned(conn, trackNamespaceFields(t, this.config.namespace), t.name));
+    // With no surviving output the encoding and the source clock may both
+    // restart. Share the catalog replacement path, including its delivery
+    // watchdog. Otherwise repair only holes, keeping healthy media ticking.
+    if (!this.activeSubscriptions.size && !ownedMedia) {
+      this.startCatalogReselection(true);
+    } else {
+      const current = () => this.mediaRecoveryOwnsConnection(conn) && this._catalogState === state;
+      void this.subscribeToMediaTracks(state, current, this._selection.video ?? undefined, 'publisher-return').catch(error => {
+        if (current()) this.failCatalogPlayback(createPlayerError('fatal', 'catalog', PlayerErrorCode.LOAD_FAILED,
+          `Could not restore returned publisher: ${String(error)}`));
+      });
+    }
+    this.refreshMediaSelection();
+  }
+
+  /** Rebuild playback for a changed catalog or a new publication on the same session. */
+  private startCatalogReselection(publisherReturn = false): void {
     this.catalogReselection?.cancel();
     let cancel!: () => void;
     const cancelled = new Promise<void>(resolve => { cancel = resolve; });
@@ -2804,7 +2962,12 @@ export class MoqtPlayer {
     // Publish the complete catalog before callbacks can observe the new graph.
     queueMicrotask(() => {
       if (!current()) return;
-      void this.reselectUpdatedCatalog(current, cancelled).catch(error => {
+      if (publisherReturn && this.state === PlayerState.PAUSED) {
+        this.catalogSlots.deferredPublisherCatalog = this._catalogState;
+        this.catalogReselection = null;
+        return;
+      }
+      void this.reselectUpdatedCatalog(current, cancelled, publisherReturn).catch(error => {
         if (!current()) return;
         this.catalogPlaybackEpoch = {}; // Retire late authorization from the failed attempt.
         this.log.warn('Catalog replacement needs delivery recovery: %s', String(error));
@@ -2896,7 +3059,7 @@ export class MoqtPlayer {
   }
 
   /** Remove the old presentation before adding a new one, retaining the session and user intent. */
-  private async reselectUpdatedCatalog(current: () => boolean, cancelled: Promise<void>): Promise<void> {
+  private async reselectUpdatedCatalog(current: () => boolean, cancelled: Promise<void>, publisherReturn: boolean): Promise<void> {
     const conn = this.connection;
     if (!conn || !current()) return;
     this.catalogPlaybackEpoch = {};
@@ -2965,7 +3128,7 @@ export class MoqtPlayer {
     if (!current() || !this._catalogState) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([cancelled, this.subscribeToMediaTracks(this._catalogState, current, retainedVideo, true), new Promise<never>((_, reject) => {
+      await Promise.race([cancelled, this.subscribeToMediaTracks(this._catalogState, current, retainedVideo, publisherReturn ? 'publisher-return' : 'replacement'), new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('Catalog replacement subscription deadline exceeded')),
           this.config.connectionTimeoutMs || SWITCH_STAGING_TIMEOUT_MS);
       })]);
@@ -6066,6 +6229,10 @@ export class MoqtPlayer {
 
   /** Retire bootstrap work and invalidate its outstanding async callbacks. */
   private cancelCatalogBootstrap(): void {
+    this.cmafReturnWaitingForVideo = null;
+    this.catalogSlots.publisherCatalogRefusal = null;
+    this.catalogSlots.publisherRefresh = false;
+    this.catalogSlots.deferredPublisherCatalog = null;
     this.bootstrapGeneration += 1;
     if (this.catalogSlots.catalogSubscribeRetryTimer !== null) {
       clearTimeout(this.catalogSlots.catalogSubscribeRetryTimer);
@@ -6141,6 +6308,9 @@ export class MoqtPlayer {
     // Publish the completed play intent before historical preparation can
     // publish seeking. A listener's newer pause, seek or selection wins.
     this.announceState(fromState, PlayerState.PLAYING);
+    const deferred = this.catalogSlots.deferredPublisherCatalog;
+    if (deferred && this.state === PlayerState.PLAYING && this.connection === locConnection)
+      this.adoptUpdatedCatalog(deferred, true);
     if (locResumeMs !== null && !this._destroyed && this.playbackIntent === true
         && this.state === PlayerState.PLAYING && this.connection === locConnection
         && this._selection === locSelection && this.activeLocSeek === locActive && this.preparingLocSeek === locPreparing) {
@@ -10291,9 +10461,10 @@ export class MoqtPlayer {
     slots.catalogTrackAlias = null;
   }
 
-  private beginCatalogRecovery(conn: MoqtConnection): void {
+  private beginCatalogRecovery(conn: MoqtConnection, publisherReturn = false): void {
     if (this._destroyed || this.isTerminalState() || this.connection !== conn) return;
-    if (this.catalogSlots.recoveryAttempted || this.catalogSlots.catalogRecovery !== null) {
+    if (this.catalogSlots.publisherRefresh && !publisherReturn) return;
+    if ((!publisherReturn && this.catalogSlots.recoveryAttempted) || this.catalogSlots.catalogRecovery !== null) {
       // Recovery declined: the feed is over for good — retire the route so a
       // late post-drain object cannot keep mutating the frozen catalog.
       this.retireCatalogAliasRoute();
@@ -10589,7 +10760,9 @@ export class MoqtPlayer {
 
   /** Abort the staged-recovery candidate; the active catalog stays untouched. */
   private failCatalogRecovery(reason: string): void {
+    const returned = this.catalogSlots.publisherRefresh && this.catalogSlots.catalogRecovery?.conn;
     if (!this.retireCatalogRecovery()) return;
+    if (returned) this.watchMissingPublisherOutputs(returned);
     this.emitError(createPlayerError(
       'degraded', 'catalog', PlayerErrorCode.CATALOG_DELTA_ERROR,
       `catalog recovery failed (${reason}) — active catalog retained, updates stopped`,
@@ -10597,10 +10770,11 @@ export class MoqtPlayer {
   }
 
   /** Retire candidate-owned requests without publishing a second diagnostic. */
-  private retireCatalogRecovery(): boolean {
+  private retireCatalogRecovery(unsubscribe = true): boolean {
     const recovery = this.catalogSlots.catalogRecovery;
     if (!recovery) return false;
     this.catalogSlots.catalogRecovery = null;
+    this.catalogSlots.publisherRefresh = false;
     recovery.coord.abort();
     this.msfSources.get(recovery.conn)?.forget(recovery.reqId, recovery.alias);
     if (recovery.fetch) this.msfSources.get(recovery.conn)?.forget(recovery.fetch.reqId, null);
@@ -10618,7 +10792,7 @@ export class MoqtPlayer {
     } else {
       for (const sid of recovery.fetchStreams.keys()) this.droppedFetchStreams.add(sid);
     }
-    if (recovery.reqId !== null) {
+    if (unsubscribe && recovery.reqId !== null) {
       void recovery.conn.unsubscribe(varint(recovery.reqId)).catch(() => { /* best effort */ });
     }
     return true;
@@ -10930,10 +11104,12 @@ export class MoqtPlayer {
     if (recovery.fetch) {
       this.catalogSlots.bootstrapFetch = { conn: recovery.conn, reqId: recovery.fetch.reqId, attempt: recovery.fetch.attempt, gen: this.bootstrapGeneration };
     }
-    // Adoption is an ordinary catalog update: no second catalog_received, no
-    // second ready event. Draft-02 declaration changes reselect below; a
-    // removal without a replacement retains the existing legacy behavior.
-    this.adoptUpdatedCatalog(state);
+    // Publish one update on this session. A confirmed return also reconciles
+    // missing outputs even if the new snapshot is byte-for-byte identical.
+    const returned = this.catalogSlots.publisherRefresh;
+    this.catalogSlots.publisherRefresh = false;
+    if (returned) this.subtitlePublication = {};
+    this.adoptUpdatedCatalog(state, returned);
     this.emitter.emit('catalog_updated', { type: 'catalog_updated', catalog: state });
   }
 
@@ -13724,9 +13900,10 @@ export class MoqtPlayer {
         slots?.catalogBootstrapCoord?.onFetchError(fetch.attempt,
           errorCode === this.invalidRangeCode() ? 'invalid-range' : 'refused');
       },
-      onRecoveryCatalogRequestError: (reqId) => {
+      onRecoveryCatalogRequestError: (reqId, code, interval) => {
         const r = slots?.catalogRecovery;
-        if (!r || r.reqId !== reqId) return false;
+        if (!slots || !r || r.reqId !== reqId) return false;
+        if (conn.draftVersion !== 14 && interval !== undefined) slots.publisherCatalogRefusal = { conn, code, interval, atMs: performance.now() };
         this.failCatalogRecovery('candidate catalog subscription refused');
         return true;
       },
@@ -14673,7 +14850,8 @@ export class MoqtPlayer {
 
     this._stats.recordDecoderConfigured();
     this.fulfillCmafBootstrapDeadline('cmaf_init');
-    if (this.config.cmafBootstrapTimeoutMs! > 0) {
+    if (this.config.cmafBootstrapTimeoutMs! > 0 && !(this.cmafReturnWaitingForVideo?.conn === this.connection
+        && this.cmafReturnWaitingForVideo?.epoch === this.catalogPlaybackEpoch)) {
       // Second bootstrap deadline: initialized but never rendered a frame
       // (codec/init mismatch class) must not be a silent black player.
       // Renewed on each video segment arrival in buildCmafAssembler's
@@ -14926,7 +15104,7 @@ export class MoqtPlayer {
   }
 
   /** Select a catalog switching set, or adopt an already-active known track. */
-  private selectCatalogTracks(catalog: CatalogState, retainedVideo?: TrackIdentity) {
+  private selectCatalogTracks(catalog: CatalogState, retainedVideo?: TrackIdentity, publisherReturn = false) {
     const activeSubscription = [...this.activeSubscriptions.values()].find(sub => sub.mediaType === 'video'
       && !(sub.trackAlias !== null && this.supersededRouting?.aliases.has(sub.trackAlias)));
     const activeVideo = (activeSubscription && catalog.tracks.find(t => t.role === 'video'
@@ -14946,7 +15124,17 @@ export class MoqtPlayer {
     // ONE selection policy, shared with candidate preparation: scope first,
     // then the alternate set inside it, then the member inside that. An
     // explicit selector is honored or reported — never substituted.
-    const configuredIntent = this.selectionIntent();
+    let configuredIntent = this.selectionIntent();
+    if (publisherReturn && configuredIntent) {
+      // A new publication can rename an identity. Keep scope, language,
+      // constraints and any pin that still exists. Re-run startup selection
+      // for a vanished pin only on this confirmed return.
+      const { videoTrack, audioTrack, ...rest } = configuredIntent;
+      const present = (id: TrackIdentity, role: 'video' | 'audio') => catalog.tracks.some(t => t.role === role
+        && this.initKey(t) === identityKey(id.namespaceFields, id.name));
+      configuredIntent = { ...rest, ...(videoTrack && present(videoTrack, 'video') ? { videoTrack } : {}),
+        ...(audioTrack && present(audioTrack, 'audio') ? { audioTrack } : {}) };
+    }
     let intent: SelectionIntent | undefined = activeVideo && configuredIntent?.videoTrack === undefined ? {
       ...configuredIntent,
       scope: configuredIntent?.scope ?? (activeVideo.renderGroup === undefined
@@ -15019,8 +15207,56 @@ export class MoqtPlayer {
     }) : null;
   }
 
+  /** Only the missing role gets a new decoder clock. A surviving output
+   * retains its requests, decoder, buffered media, and starvation monitor. */
+  private async prepareReturnedOutput(role: 'video' | 'audio', track: CatalogTrack, owner: object,
+    live: () => boolean, restart = true): Promise<void> {
+    const key = this.initKey(track), codec = track.codec ?? '';
+    if (this.usesMse(track.packaging)) {
+      const source = this.mediaSource, assembler = this.cmafAssembler;
+      const previous = this.runningInitBytes(role);
+      const oldCodec = (role === 'video' ? this.currentVideoCodec : this.cmafPendingInit?.audio?.codec) ?? '';
+      const next = this.decodeResolvedInlineInitData(track) ?? (track.initTrack ? this.initSegmentByTrack.get(this.initKey(track, track.initTrack)) : undefined);
+      if (source && previous && (oldCodec !== codec || (next && !bytesEqual(previous, next)))) {
+        if (!next) throw new Error(`No initialization for changed ${role} codec`);
+        try {
+          await this.applyMediaRetype(owner, { source, mediaType: role, codec, next, previous, previousCodec: oldCodec,
+            offset: source.getTimestampOffset?.(role), keepQueued: true });
+          if (!live() || this.mediaSource !== source) { await this.restorePendingRetypes(owner); return; }
+          assembler?.setInitSegment?.(role, next);
+          this.installedCmafInit.set(role, { source, bytes: next.slice() });
+          if (this.cmafPendingInit) this.cmafPendingInit[role] = { codec, bytes: next };
+          if (role === 'video') this.currentVideoCodec = codec;
+          this.pendingRetypes.delete(role); this.retypingMedia.delete(role);
+        } catch (error) { await this.restorePendingRetypes(owner); throw error; }
+      }
+      if (!live() || !restart) return;
+      if (assembler?.restartTrack) assembler.restartTrack(role, track.name, this.keyedCmafIdentity ? key : undefined);
+      else this.selectCmafTrack(assembler, role, track.name, this.keyedCmafIdentity ? key : undefined);
+      if (role === 'video') this.cmafVideoSynced = false;
+    } else {
+      const pipeline = role === 'video' ? this.videoPipeline : this.audioPipeline;
+      const init = this.pipelineInitData(track);
+      const bytes = init ? Uint8Array.from(atob(init), c => c.charCodeAt(0)) : new Uint8Array();
+      if (!restart) {
+        const running = this.installedDecoderConfigurations.get(role);
+        if (!running || (running.format.codec === codec && bytesEqual(running.requested, bytes)
+            && (running.format.mediaType === 'video'
+              ? running.format.width === track.width && running.format.height === track.height
+              : running.format.sampleRate === track.samplerate
+                && running.format.channels === (track.channelConfig ? Number(track.channelConfig) : undefined)))) return;
+      }
+      pipeline?.reset();
+      if (role === 'video') this.commandDispatcher?.updateVideoCodec(codec, track.width, track.height);
+      else this.commandDispatcher?.updateAudioCodec(codec, track.samplerate, track.channelConfig ? Number(track.channelConfig) : undefined);
+      if (codec) pipeline?.setCodec(codec);
+      if (codec || init) pipeline?.configure(bytes);
+    }
+  }
+
   /** Subscribe to selected media tracks in parallel through beforeSubscribe. */
-  private async subscribeToMediaTracks(catalog: CatalogState, current: () => boolean = () => true, retainedVideo?: TrackIdentity, recovery = false): Promise<void> {
+  private async subscribeToMediaTracks(catalog: CatalogState, current: () => boolean = () => true, retainedVideo?: TrackIdentity, mode: 'startup' | 'replacement' | 'publisher-return' = 'startup'): Promise<void> {
+    const recovery = mode !== 'startup', publisherReturn = mode === 'publisher-return';
     const conn = this.connection;
     const gen = this.bootstrapGeneration, epoch = this.catalogPlaybackEpoch;
     const live = (): boolean => current() && !this._destroyed && !this.isTerminalState()
@@ -15031,7 +15267,23 @@ export class MoqtPlayer {
       this._mediaSubsOk = 0;
       this._mediaSubsFailed = 0;
     }
-    const selected = this.selectCatalogTracks(catalog, retainedVideo);
+    let selected: ReturnType<MoqtPlayer['selectCatalogTracks']>;
+    try { selected = this.selectCatalogTracks(catalog, retainedVideo, publisherReturn); }
+    catch (error) {
+      if (!publisherReturn) throw error;
+      this.failCatalogPlayback(createPlayerError('fatal', 'catalog', PlayerErrorCode.LOAD_FAILED,
+        `The returned publisher has no playable media for this selection: ${String(error)}`));
+      return;
+    }
+    if (publisherReturn && ![selected.video, selected.audio].some(t => t && (t.isLive || this.returnTrackOwned(conn, trackNamespaceFields(t, this.config.namespace), t.name)))) {
+      this.failCatalogPlayback(createPlayerError('fatal', 'catalog', PlayerErrorCode.LOAD_FAILED,
+        'The returned publisher has no playable media in its catalog'));
+      return;
+    }
+
+    if (publisherReturn) for (const role of ['video', 'audio'] as const) {
+      if (!selected[role] && this._selection[role]) this.refreshMediaSelection({ [role]: null });
+    }
 
     // ── CMAF bootstrap validation: fail BEFORE any media SUBSCRIBE ──
     // A selected CMAF track with no codec string, or inline initData that
@@ -15091,6 +15343,13 @@ export class MoqtPlayer {
     const videoPackaging: TrackPackaging = mediaTrackPackaging(selected.video?.packaging);
     const audioPackaging: TrackPackaging = mediaTrackPackaging(selected.audio?.packaging);
 
+    if (publisherReturn && !this.pipelinesCreated && selected.video?.isLive
+        && this.usesMse(selected.video.packaging) && this.config.livenessTimeoutMs! > 0) {
+      // Delivery recovery owns the no-media interval. Once a video object
+      // actually arrives, the normal first-render deadline owns decoding.
+      this.cmafReturnWaitingForVideo = { conn, epoch };
+    }
+    const retainedGraph = publisherReturn && this.pipelinesCreated;
     this.createSelectedPipelines(selected);
 
     // ── Subscribe to selected tracks (parallel) ──────────────────
@@ -15100,6 +15359,7 @@ export class MoqtPlayer {
     if (selected.video) tracks.push({ name: selected.video.name, mediaType: 'video', packaging: videoPackaging });
     if (selected.audio) tracks.push({ name: selected.audio.name, mediaType: 'audio', packaging: audioPackaging });
 
+    const returnOwner = {};
     await Promise.all(tracks.map(async ({ name, mediaType, packaging }) => {
       // Guard: if destroyed during async subscription, bail out
       if (!live()) return;
@@ -15110,10 +15370,30 @@ export class MoqtPlayer {
       // must see what would actually be sent.
       const selectedTrack = mediaType === 'video' ? selected.video : selected.audio;
       const nsFields = trackNamespaceFields(selectedTrack, this.config.namespace);
-
+      if (publisherReturn && (!selectedTrack?.isLive || (mediaType === 'video' && this.pendingVideoSwitch))) return;
+      if (publisherReturn && this.returnTrackOwned(conn, nsFields, name)) {
+        const accepted = this.subscribedTrack(mediaType);
+        if (retainedGraph && selectedTrack && accepted && this.initKey(accepted) === this.initKey(selectedTrack))
+          await this.prepareReturnedOutput(mediaType, selectedTrack, returnOwner, live, false);
+        return;
+      }
       // §5.1: Run through beforeSubscribe hook — null cancels the subscription
       const intent = this.hooks.beforeSubscribe.run({ trackName: name, mediaType, namespace: nsFields });
       if (!intent || !live()) return;
+      if (retainedGraph && selectedTrack) {
+        try { await this.prepareReturnedOutput(mediaType, selectedTrack, returnOwner, live); }
+        catch (error) {
+          if (!live()) return;
+          if (!this.subscribedTrack(mediaType === 'video' ? 'audio' : 'video')) throw error;
+          this.emitError(createPlayerError('degraded', 'catalog', PlayerErrorCode.LOAD_FAILED,
+            `Could not restore ${mediaType} "${name}": ${String(error)}`));
+          return;
+        }
+        if (!live() || this.returnTrackOwned(conn, nsFields, name)) return;
+        const previous = this._selection[mediaType];
+        if (previous && identityKey(previous.namespaceFields, previous.name) !== this.initKey(selectedTrack))
+          this.refreshMediaSelection({ [mediaType]: null });
+      }
       if (!recovery) this._mediaSubsExpected++;
 
       const nsBytes = nsFields.map(field => this.enc.encode(field));
@@ -15146,10 +15426,18 @@ export class MoqtPlayer {
       const connAtSubscribe = conn;
       let subRegistered = false;
       let warmOwner: WarmMediaOwner | null = null;
+      let superseded = false;
       const registerMediaSub = (reqIdBigInt: bigint): void => {
         if (subRegistered) return;
         subRegistered = true;
         if (!live()) throw new Error('Media subscription retired before emission');
+        // Authorization may have awaited. The normal watchdog or a switch
+        // can acquire the identity between planning and this pre-wire hook.
+        if (publisherReturn && (this.returnTrackOwned(conn, nsFields, name)
+            || (mediaType === 'video' && this.pendingVideoSwitch))) {
+          superseded = true;
+          throw new Error('Returned track already has a subscription owner');
+        }
         this.pendingAliasBinds.add(reqIdBigInt);
         const subscription = {
           trackName: name, mediaType, trackAlias: null, namespace: nsFields,
@@ -15188,7 +15476,7 @@ export class MoqtPlayer {
         if (registeredId !== null) {
           this.retireMediaSubscription(registeredId, connAtSubscribe);
         }
-        if (this.catalogPlaybackEpoch === epoch) throw err;
+        if (!superseded && this.catalogPlaybackEpoch === epoch) throw err;
         return;
       }
 
@@ -15274,8 +15562,16 @@ export class MoqtPlayer {
     if (!live()) return;
 
     // ── Auto-subscribe to mediatimeline track (§7.2) ──────────────
-    await this.subscribeMediaTimeline(catalog, [selected.video, selected.audio], subscribeOptions);
+    await this.subscribeMediaTimeline(catalog, [selected.video, selected.audio], subscribeOptions, publisherReturn);
+    if (!live()) return;
     const dependsOnSelected = this.dependsOnSelected(catalog, [selected.video, selected.audio]);
+    if (publisherReturn) for (const [id, sub] of this.activeSubscriptions) {
+      if (sub.mediaType !== 'eventtimeline' || (sub.trackAlias !== null && this.supersededRouting?.aliases.has(sub.trackAlias))) continue;
+      const declared = this.catalogTrackFor(sub.trackName, sub.namespace ?? namespaceFields(this.config.namespace));
+      if (declared && this.eventDependsOnSelected(declared, dependsOnSelected)) continue;
+      this.retireMediaSubscription(id, conn);
+      void conn.unsubscribe(id).catch(() => {});
+    }
 
     // ── Auto-subscribe to init tracks (CMSF §3.1) ──────────────
     // Init tracks deliver ftyp+moov initialization segments for CMAF-packaged media.
@@ -15308,10 +15604,11 @@ export class MoqtPlayer {
       };
       // mediaType 'video' is a placeholder — routing is driven by packaging.
       const key = identityKey(initNamespace, initName);
+      if (publisherReturn && this.returnTrackOwned(conn, initNamespace, initName)) continue;
       const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, initOptions, {
         trackName: initName, mediaType: 'video', packaging: 'init',
       }, (id) => { this.initTrackRequestIds.set(key, id); },
-      (id) => { if (this.connection === conn && this.initTrackRequestIds.get(key) === id) this.initTrackRequestIds.delete(key); });
+      (id) => { if (this.connection === conn && this.initTrackRequestIds.get(key) === id) this.initTrackRequestIds.delete(key); }, live);
       this.log.info('Subscribe init track "%s" requestId=%s', initName, reqIdBigInt);
     }
 
@@ -15334,16 +15631,18 @@ export class MoqtPlayer {
       if (!live()) break;
       const nsBytes = trackNamespaceFields(evtTrack, this.config.namespace).map(field => this.enc.encode(field));
       const nameBytes = this.enc.encode(evtTrack.name);
+      if (publisherReturn && this.returnTrackOwned(conn, trackNamespaceFields(evtTrack, this.config.namespace), evtTrack.name)) continue;
       const eventOptions = subscribeOptions ?? { subscriptionFilter: { type: 'LargestObject' as const } };
       const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventOptions, {
         trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'locmaf',
-      });
+      }, undefined, undefined, live);
       this.log.info('Subscribe LOCMAF event-only track "%s" (role=%s) requestId=%s',
         evtTrack.name, evtTrack.role ?? '(none)', reqIdBigInt);
     }
   }
 
-  private eventRequests = new WeakMap<MoqtConnection, Set<string>>();
+  /** Includes asynchronous preparation before the SDK allocates the request ID. */
+  private auxRequests = new WeakMap<MoqtConnection, Map<string, () => boolean>>();
 
   private refreshEventTimelines(catalog: CatalogState): void {
     const conn = this.connection, epoch = this.catalogPlaybackEpoch;
@@ -15357,14 +15656,7 @@ export class MoqtPlayer {
         ? [this.catalogTrackFor(sub.trackName, sub.namespace ?? namespaceFields(this.config.namespace), sub.mediaType)]
         : []);
     const accompanies = this.dependsOnSelected(catalog, selected);
-    const events = catalog.tracks.filter(t => {
-      if (t.packaging !== 'eventtimeline') return false;
-      try { return accompanies(t); }
-      catch (error) {
-        this.log.warn('Skipping event timeline "%s": %s', t.name, error instanceof Error ? error.message : String(error));
-        return false;
-      }
-    });
+    const events = catalog.tracks.filter(t => t.packaging === 'eventtimeline' && this.eventDependsOnSelected(t, accompanies));
     const keys = new Set(events.map(t => this.initKey(t)));
     for (const [id, sub] of this.activeSubscriptions) {
       if (sub.mediaType !== 'eventtimeline' || !sub.namespace || keys.has(identityKey(sub.namespace, sub.trackName))) continue;
@@ -15376,6 +15668,14 @@ export class MoqtPlayer {
     });
   }
 
+  private eventDependsOnSelected(track: CatalogTrack, accompanies: (t: CatalogTrack) => boolean): boolean {
+    try { return accompanies(track); }
+    catch (error) {
+      this.log.warn('Skipping event timeline "%s": %s', track.name, error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  }
+
   /** Subscribe the JSON event timelines that accompany the selected media, including
    * WebVTT and CMSF SAP. These subscriptions, like their aliases, belong to one connection. */
   private async subscribeEventTimelines(catalog: CatalogState, selected: ReadonlyArray<CatalogTrack | undefined>,
@@ -15384,33 +15684,28 @@ export class MoqtPlayer {
     const eventTimelineTracks = matching ?? catalog.tracks.filter(
       (t: CatalogTrack) =>
         t.packaging === 'eventtimeline' &&
-        dependsOnSelected(t),
+        this.eventDependsOnSelected(t, dependsOnSelected),
     );
 
     const conn = this.connection;
     if (!conn) return;
-    const pending = this.eventRequests.get(conn) ?? new Set<string>();
-    this.eventRequests.set(conn, pending);
     for (const evtTrack of eventTimelineTracks) {
       if (!live()) break;
 
       const fields = trackNamespaceFields(evtTrack, this.config.namespace);
       const key = identityKey(fields, evtTrack.name);
-      if (pending.has(key) || [...this.activeSubscriptions.values()].some(sub => sub.mediaType === 'eventtimeline'
+      if ([...this.activeSubscriptions.values()].some(sub => sub.mediaType === 'eventtimeline'
         && sub.namespace !== undefined && identityKey(sub.namespace, sub.trackName) === key)) continue;
       const nsBytes = fields.map(field => this.enc.encode(field));
       const nameBytes = this.enc.encode(evtTrack.name);
       // Eventtimeline objects are typically small JSON payloads; LargestObject
       // ensures we get recent events without waiting for the next group start.
       const eventTimelineOptions = subscribeOptions ?? { subscriptionFilter: { type: 'LargestObject' as const } };
-      pending.add(key);
-      try {
-        const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventTimelineOptions, {
-          trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'eventtimeline',
-        });
-        this.log.info('Subscribe eventtimeline "%s" (eventType=%s) requestId=%s',
-          evtTrack.name, evtTrack.eventType ?? '(none)', reqIdBigInt);
-      } finally { pending.delete(key); }
+      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventTimelineOptions, {
+        trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'eventtimeline',
+      }, undefined, undefined, live);
+      this.log.info('Subscribe eventtimeline "%s" (eventType=%s) requestId=%s',
+        evtTrack.name, evtTrack.eventType ?? '(none)', reqIdBigInt);
     }
   }
 
@@ -15441,13 +15736,25 @@ export class MoqtPlayer {
    * (no encode or presentation observation, no timeline for a seek).
    */
   private async subscribeMediaTimeline(catalog: CatalogState, selected: ReadonlyArray<CatalogTrack | undefined>,
-    subscribeOptions: unknown): Promise<void> {
+    subscribeOptions: unknown, reconcile = false): Promise<void> {
     // §7: A mediatimeline track provides PTS→location mapping for seek.
     // §7.2: MUST have depends, mimeType "application/json".
     const dependsOnSelected = this.dependsOnSelected(catalog, selected);
     const timelineTrack = catalog.tracks.find(
       (t: CatalogTrack) => t.packaging === 'mediatimeline' && dependsOnSelected(t),
     );
+    if (reconcile && this.connection) {
+      const desired = timelineTrack && this.initKey(timelineTrack);
+      for (const [id, sub] of this.activeSubscriptions) {
+        if (sub.mediaType !== 'mediatimeline' || desired === identityKey(sub.namespace ?? namespaceFields(this.config.namespace), sub.trackName)) continue;
+        this.retireMediaSubscription(id, this.connection);
+        void this.connection.unsubscribe(id).catch(() => {});
+      }
+      if (this.timelineRequestId !== null && !this.activeSubscriptions.has(this.timelineRequestId)) {
+        this.timelineRequestId = null; this.timelineSource = null; this.timelineState = null;
+      }
+      if (timelineTrack && this.returnTrackOwned(this.connection, trackNamespaceFields(timelineTrack, this.config.namespace), timelineTrack.name)) return;
+    }
     if (timelineTrack && this.connection && this.subscriptionManager) {
       this.timelinePayloadFailure = null;
       this.timelineState = createTimelineState(timelineTrack, catalog, namespaceFields(this.config.namespace));
@@ -15473,7 +15780,7 @@ export class MoqtPlayer {
         if (this.timelineRequestId === id && this.timelineSource === registration) {
           this.timelineRequestId = null; this.timelineSource = null;
         }
-      });
+      }, () => !reconcile || this._catalogState === catalog);
       this.log.info('Subscribe mediatimeline "%s" requestId=%s', timelineTrack.name, reqIdBigInt);
     }
   }
@@ -15493,20 +15800,21 @@ export class MoqtPlayer {
     info: { trackName: string; mediaType: 'video' | 'audio' | 'mediatimeline' | 'eventtimeline'; packaging: TrackPackaging },
     onRegistered?: (reqId: bigint) => void,
     onRolledBack?: (reqId: bigint) => void,
+    current: () => boolean = () => true,
   ): Promise<bigint | undefined> {
     const conn = this.connection;
     if (!conn) throw new Error('subscribeAuxTrackOwned: no connection');
-    const declared = this.catalogTrackFor(info.trackName, nsBytes.map(field => new TextDecoder().decode(field)));
+    const fields = nsBytes.map(field => new TextDecoder().decode(field));
+    const declared = this.catalogTrackFor(info.trackName, fields);
     if (declared && !this.catalogTrackAllowed(declared)) return undefined;
     const gen = this.bootstrapGeneration, epoch = this.catalogPlaybackEpoch;
-    const live = (): boolean => !this._destroyed && !this.isTerminalState()
+    const live = (): boolean => current() && !this._destroyed && !this.isTerminalState()
       && this.subscriptionManager !== null && this.connection === conn && this.bootstrapGeneration === gen && this.catalogPlaybackEpoch === epoch;
     if (!live()) throw new Error('Auxiliary subscription retired before emission');
-    if (this.hooks.beforeSubscribe.run({
-      trackName: info.trackName, namespace: nsBytes.map(field => new TextDecoder().decode(field)),
-      mediaType: info.packaging === 'init' ? 'init' : info.mediaType,
-    }) === null) return undefined;
-    if (!live()) throw new Error('Auxiliary subscription retired by beforeSubscribe');
+    const key = identityKey(fields, info.trackName), pending = this.auxRequests.get(conn) ?? new Map<string, () => boolean>();
+    if (pending.get(key)?.()) return undefined;
+    this.auxRequests.set(conn, pending);
+    pending.set(key, live);
     let registered: bigint | null = null;
     const register = (reqId: bigint): void => {
       if (registered !== null) return;
@@ -15514,8 +15822,7 @@ export class MoqtPlayer {
       if (!live()) throw new Error('Auxiliary subscription retired before emission');
       this.pendingAliasBinds.add(reqId);
       this.activeSubscriptions.set(reqId, {
-        trackName: info.trackName, mediaType: info.mediaType, trackAlias: null,
-        namespace: nsBytes.map(field => new TextDecoder().decode(field)),
+        trackName: info.trackName, mediaType: info.mediaType, trackAlias: null, namespace: fields,
       });
       this.pendingMediaSubs.set(reqId, {
         trackName: info.trackName, mediaType: info.mediaType, packaging: info.packaging,
@@ -15523,6 +15830,9 @@ export class MoqtPlayer {
       onRegistered?.(reqId);
     };
     try {
+      if (this.hooks.beforeSubscribe.run({ trackName: info.trackName, namespace: fields,
+        mediaType: info.packaging === 'init' ? 'init' : info.mediaType }) === null) return undefined;
+      if (!live()) throw new Error('Auxiliary subscription retired by beforeSubscribe');
       const reqId = await conn.subscribe(nsBytes, nameBytes,
         { ...((options as object | undefined) ?? {}),
           ...(info.packaging !== 'init' ? { ...this.subscriberPriorityFor(info.mediaType), ...this.mediaTerminalOptions(conn) } : {}), onRequestId: (id: bigint) => register(BigInt(id)) } as never);
@@ -15537,8 +15847,10 @@ export class MoqtPlayer {
         this.retireMediaSubscription(registered, conn);
         onRolledBack?.(registered);
       }
-      if (this.catalogPlaybackEpoch !== epoch) return undefined;
+      if (this.catalogPlaybackEpoch !== epoch || !current()) return undefined;
       throw err;
+    } finally {
+      if (pending.get(key) === live) pending.delete(key);
     }
   }
 
@@ -15759,6 +16071,15 @@ export class MoqtPlayer {
    * that delivers exactly one object before dying is still armed.
    */
   private stampMediaArrival(trackAlias: bigint): void {
+    const waiting = this.cmafReturnWaitingForVideo;
+    if (waiting && waiting.conn === this.connection && waiting.epoch === this.catalogPlaybackEpoch
+        && this.subscriptionManager?.getMediaType(trackAlias) === 'video') {
+      this.cmafReturnWaitingForVideo = null;
+      if (this.cmafInitialized && this.config.cmafBootstrapTimeoutMs! > 0) {
+        this.cmafFirstFrameDeadlineStartedAt = Date.now();
+        this.expectCmafBootstrapDeadline('cmaf_first_frame', this.config.cmafBootstrapTimeoutMs!);
+      }
+    }
     const watch = this.connection && this.publisherWatches.get(this.connection);
     if (watch?.withdrawn.size) for (const sub of this.activeSubscriptions.values()) {
       if (sub.trackAlias === trackAlias) watch.withdrawn.get(JSON.stringify(
