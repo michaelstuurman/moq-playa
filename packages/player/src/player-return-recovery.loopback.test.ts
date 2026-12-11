@@ -436,6 +436,19 @@ it('asks again when the relay ends the replacement of a silent survivor before a
   } finally { await f.close(); }
 });
 
+it('waits for the publisher when the replacement of a silent survivor is refused as not existing', async () => {
+  const f = await fixture();
+  try {
+    await vi.advanceTimersByTimeAsync(10);
+    await f.returned(); await f.accept('catalog'); await f.snapshot();
+    expect(f.restarts).toEqual(['video']); expect(f.requests('video')).toHaveLength(2);
+    await f.peer.server.rejectSubscribe(f.current('video'), 0x10n, 'does not exist'); await wire();
+    await vi.advanceTimersByTimeAsync(5000); await wire();
+    expect(f.player.state, JSON.stringify(f.errors)).toBe('playing');
+    expect(f.errors).toEqual(['Track "video" refused: does not exist (code=0x10)']); // reported, not fatal
+  } finally { await f.close(); }
+});
+
 it('repairs a survivor whose end arrives as a completed track, once its delivery has drained', async () => {
   const f = await fixture([video, audio]);
   try {

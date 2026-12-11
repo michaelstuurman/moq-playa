@@ -16317,10 +16317,12 @@ export class MoqtPlayer {
         }
         // REQUEST_ERROR Retry Interval 0 advises against retrying as sent
         // (draft18 §10.6, draft22 §9.4). Do not turn it into a fresh incident.
-        // A survivor of a publisher's return is the exception to the single
-        // attempt: a relay may bind its first replacement to the publication
-        // that is ending and end it too, so it climbs the ordinary ladder.
-        if (announced && !restart.survivor) {
+        // A survivor of a publisher's return whose replacement was accepted
+        // and then stayed silent is the exception to the single attempt: a
+        // relay may bind it to the publication that is ending and end it too,
+        // so it climbs the ordinary ladder. A refused one is handled as any
+        // announced restart, the wait for a missing publisher included.
+        if (announced && (!restart.survivor || restart.refusal || restart.failure)) {
           const refusal = restart.refusal as LivenessRestart['refusal'];
           if (!restart.failure && refusal?.errorCode === (connection.draftVersion === 14 ? 4n : BigInt(RequestError.DOES_NOT_EXIST)))
             await this.waitForTrackArrival(refusal.atMs, this.config.publisherWaitMs! - (performance.now() - refusal.atMs), restart, true);
