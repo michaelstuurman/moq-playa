@@ -844,6 +844,8 @@ export interface CmafAssemblerLike {
    * state may ignore the call.
    */
   clearPending?(mediaType: 'video' | 'audio'): void;
+  /** Restart one publisher input while preserving buffered output and the other track's placement. */
+  restartTrack?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): void;
   reset(): void;
   destroy(): void;
 }

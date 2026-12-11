@@ -161,9 +161,9 @@ export class CommandDispatcher {
   private videoCodec: string;
   private videoWidth: number | undefined;
   private videoHeight: number | undefined;
-  private readonly audioCodec: string;
-  private readonly audioSampleRate: number | undefined;
-  private readonly audioChannels: number | undefined;
+  private audioCodec: string;
+  private audioSampleRate: number | undefined;
+  private audioChannels: number | undefined;
 
   private readonly onError: ((mediaType: 'video' | 'audio', error: Error) => void) | undefined;
   private readonly onFeedback: ((fb: DecoderFeedback) => void) | undefined;
@@ -556,6 +556,13 @@ export class CommandDispatcher {
     this.videoCodec = codec;
     this.videoWidth = width;
     this.videoHeight = height;
+  }
+
+  /** Apply the declaration of a returned audio track to its next configure command. */
+  updateAudioCodec(codec: string, sampleRate?: number, channels?: number): void {
+    this.audioCodec = codec;
+    this.audioSampleRate = sampleRate;
+    this.audioChannels = channels;
   }
 
   private audioTimingUnavailable(reason: AudioTimingRefusal, revision: number): void {

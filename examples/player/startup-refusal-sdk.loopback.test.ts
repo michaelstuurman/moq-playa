@@ -5,6 +5,7 @@ import ts from 'typescript';
 import { MoqtPlayer, PlayerErrorCode, buildCatalogSelection, usesMsePath } from '@openmoq/player';
 import type { MoqtPlayerConfig } from '@openmoq/player';
 import { MoqtConnection } from '@openmoq/webtransport';
+import { varint } from '@openmoq/transport';
 import { createLoopback, flush } from '../../packages/webtransport/src/testkit/loopback.js';
 import { TeardownBarrier, parseVideoAltGroup, waitForOutput } from './view-selection.js';
 import { playbackOwnerIsCurrent, selectionMenus } from './selection-controls.js';
@@ -34,7 +35,7 @@ const nodes = source.statements.filter(
   || ts.isExpressionStatement(n) && n.getText(source).startsWith('setInterval(') && n.getText(source).includes('No media for')
 );
 const code = ts.transpileModule(nodes.map(n => n.getText(source)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-function fixture(acceptWatch = false) {
+function fixture(acceptWatch = false, media: Partial<MoqtPlayerConfig> = {}) {
   const namespaceRequests: Array<{ server: MoqtConnection; id: bigint }> = [];
   const peers: Array<{
     client: MoqtConnection;
@@ -61,7 +62,7 @@ function fixture(acceptWatch = false) {
         else void server.rejectSubscribeNamespace(id, 1n, 'discovery unavailable');
       };
       super({
-        ...config,
+        ...config, ...media,
         createConnection: () => client,
         createTransport: async () => {
           void server.connect(b).catch(() => {});
@@ -266,5 +267,58 @@ it('abandons a hung replacement tune-in at 15000 ms', async () => {
     expect(f.logs.some(line => line.includes('tune-in timed out'))).toBe(false);
     await vi.advanceTimersByTimeAsync(1); await flush(128);
     expect(f.logs.some(line => line.includes('tune-in timed out after 15000ms'))).toBe(true);
+  } finally { await f.close(); }
+});
+
+it('retunes once with the example’s 30 second no-media timer after a returned publisher refuses delivery', async () => {
+  const f = fixture(true, {
+    disableVideo: true,
+    createRenderer: () => ({ enqueue() {}, flush() {}, destroy() {}, onFirstFrame: null, onFrameRendered: null, onStall: null }),
+    createVideoDecoder: () => ({ configure() {}, decode() {}, flush: async () => {}, reset() {}, destroy() {}, queueDepth: 0, onFrame: null, onError: null }),
+    createAudioDecoder: () => ({ configure() {}, decode() {}, flush: async () => {}, reset() {}, destroy() {}, queueDepth: 0, onData: null, onError: null }),
+    createAudioOutput: () => ({ schedule() {}, flush() {}, destroy() {}, currentPlayoutTimeUs: 0 }),
+  });
+  const catalog = new TextEncoder().encode(JSON.stringify({ version: 'draft-02', tracks: [
+    { name: 'audio', role: 'audio', packaging: 'loc', isLive: true, bitrate: 96000, codec: 'opus', samplerate: 48000, channelConfig: '2' },
+  ] }));
+  async function send(server: MoqtConnection, alias: bigint, bytes: Uint8Array) {
+    const stream = await server.openSubgroup(alias, 0n, 0n);
+    await server.sendObject(stream, 0n, bytes); await server.closeSubgroup(stream); await flush(256);
+  }
+  try {
+    await f.context.startPlayback(); await flush(256);
+    const first = f.peers[0]!, watch = f.namespaceRequests[0]!;
+    await first.server.sendNamespace(watch.id, []); await first.server.acceptSubscribe(first.requests[0]!.id, 1n);
+    await send(first.server, 1n, catalog);
+    const audio = first.requests.find(r => r.name === 'audio')!;
+    expect(audio, f.logs.join(' | ')).toBeDefined();
+    await first.server.acceptSubscribe(audio.id, 2n); await flush(256);
+    await vi.advanceTimersByTimeAsync(5); await send(first.server, 2n, Uint8Array.of(1));
+    expect(f.context.lastMediaMs).toBe(5);
+    await first.server.publishDone(audio.id, varint(0n), 'publisher left');
+    await first.server.sendNamespaceDone(watch.id, []); await flush(256);
+    await first.server.sendNamespace(watch.id, []); await flush(256);
+    const again = first.requests.filter(r => r.name === 'catalog');
+    expect(again).toHaveLength(2); await first.server.acceptSubscribe(again[1]!.id, 3n);
+    await send(first.server, 3n, catalog);
+    const deliveries = first.requests.filter(r => r.name === 'audio');
+    expect(deliveries, f.logs.join(' | ')).toHaveLength(2);
+    // A one-minute minimum prevents an identical request on this session
+    // while the actual example's cross-session watchdog reaches its bound.
+    const reject = first.server.session.rejectSubscribe.bind(first.server.session);
+    const response = vi.spyOn(first.server.session, 'rejectSubscribe').mockImplementation((...args) => reject(...args).map(a =>
+      a.type === 'send_control' && a.message.type === 'REQUEST_ERROR'
+        ? { ...a, message: { ...a.message, retryInterval: varint(60001n) } } : a));
+    await first.server.rejectSubscribe(deliveries[1]!.id, 4n, 'unavailable'); response.mockRestore(); await flush(256);
+    await vi.advanceTimersByTimeAsync(30000); await flush(256);
+    expect(f.peers).toHaveLength(1); expect(f.logs.some(s => s.includes('No media for'))).toBe(false);
+    await vi.advanceTimersByTimeAsync(2000); await flush(256);
+    expect(f.logs.filter(s => s.includes('No media for'))).toHaveLength(1); expect(f.peers).toHaveLength(2);
+    expect(first.requests.map(r => r.name)).toEqual(['catalog', 'audio', 'catalog', 'audio']);
+    const second = f.peers[1]!;
+    await second.server.acceptSubscribe(second.requests[0]!.id, 1n); await send(second.server, 1n, catalog);
+    expect(second.requests.map(r => r.name)).toEqual(['catalog', 'audio']);
+    await second.server.acceptSubscribe(second.requests[1]!.id, 2n); await send(second.server, 2n, Uint8Array.of(2));
+    expect(f.context.lastMediaMs).toBeGreaterThan(30000);
   } finally { await f.close(); }
 });
