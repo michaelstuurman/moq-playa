@@ -11,6 +11,7 @@
  * @module
  */
 
+export type { SubtitleControlOptions } from '@openmoq/browser';
 export { Player } from './player.js';
 export { catToken, AuthorizationError } from '@openmoq/player';
 export type { PlayerAuthorization, AuthorizationToken, AuthorizationProvider, AuthorizationContext, AuthorizationOperation, VideoPresentation, VideoPlaybackQualityStats, VideoPresentationObservation, AudioSelectionOptions, AudioTimelineReference, MediaSelectionOptions, MediaTimelineAnchor, MediaTimelineReference } from '@openmoq/player';

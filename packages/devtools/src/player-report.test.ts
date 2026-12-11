@@ -117,6 +117,7 @@ it('accounts an oversized report as a whole sparse delivery drop', async () => {
 
 it('starts a fresh read after reattachment when the previous read settles', async () => {
   const h = fixture(); let resolve!: (value: PlayerStatsReport) => void;
+  vi.setSystemTime(new Date('2026-01-01T00:00:00.999Z'));
   h.read.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
   try {
     const replies = h.attach().map(decodeMessage);
@@ -129,7 +130,10 @@ it('starts a fresh read after reattachment when the previous read settles', asyn
     expect(h.read).toHaveBeenCalledTimes(2);
     const reports = h.drain().filter(f => f.kind === 'stats_report');
     expect(reports).toHaveLength(1);
-    expect(JSON.stringify(reports)).not.toContain('999');
+    const entries = reports[0]!.entries;
+    expect(entries).toContainEqual(expect.objectContaining({ id: 'playback', type: 'playback' }));
+    expect(entries).not.toContainEqual(expect.objectContaining({ id: 'old' }));
+    expect(entries).not.toContainEqual(expect.objectContaining({ framesDecoded: 999 }));
   } finally { await h.close(); }
 });
 it('registry disposal suppresses pending reads and all subsequent sampling', async () => {

@@ -621,6 +621,10 @@ export interface SapEventReceivedEvent {
  */
 export interface EventTimelineReceivedEvent {
   readonly type: 'event_timeline';
+  /** Namespace-qualified catalog identity, including inherited namespace fields. */
+  readonly trackKey?: string;
+  /** MoQ group of this object. Independent groups can arrive out of order. */
+  readonly groupId?: bigint;
   /** MSF-02 §8.1 header bytes; absent when no header was provided. */
   readonly header?: Uint8Array;
   /** Name of the eventtimeline track in the catalog. */

@@ -48,6 +48,7 @@ import { PlaybackPipeline, SyncController, DeliveryLagDetector, isKeyframePayloa
 import { BufferBasedController } from '@openmoq/playback';
 import type { ClockSource, DecoderCommand, PlaybackEvent, RecoveryAction, RecoveryController, DecoderFeedback, PlaybackInputObserver, AudioTimingSource, VideoTimingSource, PlaybackSample } from '@openmoq/playback';
 import type { AltGroup, CatalogState, CatalogTrack, ResolvedTrackNamespace } from '@openmoq/msf';
+import { WEBVTT_EVENT_TYPE } from './webvtt.js';
 import type { SelectionIntent, TrackIdentity } from './catalog-selection.js';
 import { buildCatalogSelection, resolveSelection } from './catalog-selection.js';
 import { composeSelection } from './selection-composition.js';
@@ -2575,6 +2576,33 @@ export class MoqtPlayer {
   /** Accepted/adopted output identities, independent of startup selectors. */
   get selection(): MediaSelectionSnapshot { return this._selection; }
 
+  /** Supported text tracks that accompany the selected video identity. */
+  get subtitleTracks(): readonly { key: string; name: string; lang: string; label?: string }[] {
+    const catalog = this._catalogState ?? this.catalogSlots.catalogManager?.currentState;
+    const video = this._selection.video;
+    if (!catalog || !video || this._destroyed) return [];
+    const key = identityKey(video.namespaceFields, video.name);
+    const selected = catalog.tracks.find(track => this.initKey(track) === key);
+    const accompaniesVideo = this.dependsOnSelected(catalog, [selected]);
+    return catalog.tracks.filter(t => t.packaging === 'eventtimeline'  && t.eventType === WEBVTT_EVENT_TYPE
+      && (t.role === 'subtitle' || t.role === 'caption') && t.mimeType === 'application/json'
+      && accompaniesVideo(t))
+      .map(t => ({key: this.initKey(t), name: t.name, lang: t.lang ?? 'und', ...(t.label ? {label: t.label} : {})}));
+  }
+
+  /** Source PTS zero on the current MSE video element, including both assembler
+   * rebasing and SourceBuffer.timestampOffset. Unproven placement stays null. */
+  get subtitlePlacement(): { token: object; zeroSeconds: number } | null {
+    if (this._destroyed || this.isTerminalState() || !this._selection.video) return null;
+    const assembler = this.cmafAssembler, source = this.mediaSource;
+    const placement = assembler?.capturePresentationPlacement?.('video');
+    const offset = source?.getTimestampOffset?.('video');
+    const zero = placement?.toRebasedTimeUs(0n);
+    if (!zero || !placement || zero.denominator <= 0n || offset === undefined || !Number.isFinite(offset)) return null;
+    const zeroSeconds = Number(zero.numerator) / Number(zero.denominator) / 1e6 + offset;
+    return Number.isFinite(zeroSeconds) ? {token: placement.token, zeroSeconds} : null;
+  }
+
   /** Canonical raw reference; audio is preferred while it is established. */
   get mediaTimelineReference(): MediaTimelineReference | null {
     if (this._selection.audio !== null) return this.audioTimelineReference;
@@ -2761,6 +2789,7 @@ export class MoqtPlayer {
     }
     if (rebuild) this.startCatalogReselection();
     this.refreshMediaSelection();
+    if (!rebuild) this.refreshEventTimelines(state);
   }
 
   /** Rebuild playback for a changed catalog on the same session (MSF-02). */
@@ -4315,7 +4344,15 @@ export class MoqtPlayer {
   }
 
   private emitQualityEvent<K extends 'quality_switching' | 'quality_switched' | 'quality_switch_failed'>(event: K, data: PlayerEventMap[K]): void {
-    try { this.emitter.emitIsolated(event, data); }
+    if (event === 'quality_switched' && this._catalogState) {
+      try { this.refreshEventTimelines(this._catalogState); }
+      catch (error) {
+        this.log.warn('Event timeline refresh failed after a quality switch: %s', error instanceof Error ? error.message : String(error));
+      }
+    }
+    try {
+      this.emitter.emitIsolated(event, data);
+    }
     catch (error) {
       try { this.log.warn('Quality observer failed for %s: %s', event, error instanceof Error ? error.message : String(error)); }
       catch { /* An observer cannot revoke completed playback state. */ }
@@ -5630,6 +5667,8 @@ export class MoqtPlayer {
           const records = parseEventTimeline(obj.payload, catalog?.msfDraft);
           this.emitter.emit('event_timeline', {
             type: 'event_timeline',
+            trackKey: key,
+            groupId: BigInt(obj.groupId),
             ...(header === undefined ? {} : { header }),
             trackName,
             eventType,
@@ -6630,6 +6669,19 @@ export class MoqtPlayer {
     // Not awaited: the handover is done, and its caller must not wait for an
     // auxiliary track's SUBSCRIBE_OK.
     void this.resubscribeMediaTimeline(newConnection);
+    // The candidate prepared video and audio. Event subscriptions expire with the
+    // old connection, independently of whether a media timeline was advertised.
+    const catalog = this._catalogState;
+    if (catalog) {
+      const epoch = this.catalogPlaybackEpoch;
+      const live = () => !this._destroyed && !this.isTerminalState() && this.connection === newConnection
+        && this._catalogState === catalog && this.catalogPlaybackEpoch === epoch;
+      void this.subscribeEventTimelines(catalog, [this.subscribedTrack('video'), this.subscribedTrack('audio')],
+        buildSubscribeOptions(this.config), live).catch(err => {
+          if (live()) this.log.warn('Event timeline was not subscribed on the replacement session: %s',
+            err instanceof Error ? err.message : String(err));
+        });
+    }
   }
 
   /**
@@ -15263,34 +15315,9 @@ export class MoqtPlayer {
       this.log.info('Subscribe init track "%s" requestId=%s', initName, reqIdBigInt);
     }
 
-    // ── Auto-subscribe to eventtimeline (SAP) tracks (§8.2) ────────
-    // §8: Eventtimeline tracks provide event metadata for associated media tracks.
-    // CMSF §3.6: SAP tracks (eventType "org.ietf.moq.cmsf.sap") provide
-    // keyframe locations and earliest presentation times. The player MUST
-    // subscribe to SAP tracks linked to subscribed media tracks so the relay
-    // knows to begin delivery and so the player can receive SAP metadata.
-    // @see draft-ietf-moq-msf-00 §8.2 (Event Timeline Catalog requirements)
-    // @see draft-ietf-moq-cmsf-00 §3.6.1 (SAP Type Timeline)
-    const eventTimelineTracks = catalog.tracks.filter(
-      (t: CatalogTrack) =>
-        t.packaging === 'eventtimeline' &&
-        dependsOnSelected(t),
-    );
-
-    for (const evtTrack of eventTimelineTracks) {
-      if (!live()) break;
-
-      const nsBytes = trackNamespaceFields(evtTrack, this.config.namespace).map(field => this.enc.encode(field));
-      const nameBytes = this.enc.encode(evtTrack.name);
-      // Eventtimeline objects are typically small JSON payloads; LargestObject
-      // ensures we get recent events without waiting for the next group start.
-      const eventTimelineOptions = subscribeOptions ?? { subscriptionFilter: { type: 'LargestObject' as const } };
-      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventTimelineOptions, {
-        trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'eventtimeline',
-      });
-      this.log.info('Subscribe eventtimeline "%s" (eventType=%s) requestId=%s',
-        evtTrack.name, evtTrack.eventType ?? '(none)', reqIdBigInt);
-    }
+    const eventsCatalog = this._catalogState ?? catalog;
+    await this.subscribeEventTimelines(eventsCatalog, [selected.video, selected.audio], subscribeOptions,
+      () => live() && (this._catalogState ?? catalog) === eventsCatalog);
 
     // LOCMAF event-only tracks (draft-einarsson-moq-locmaf-01 §14): a locmaf track
     // of a non-media role whose chunks carry emsg genBoxes and no samples. Selected
@@ -15316,13 +15343,91 @@ export class MoqtPlayer {
     }
   }
 
+  private eventRequests = new WeakMap<MoqtConnection, Set<string>>();
+
+  private refreshEventTimelines(catalog: CatalogState): void {
+    const conn = this.connection, epoch = this.catalogPlaybackEpoch;
+    if (!conn || !this.subscriptionManager) return;
+    const live = () => this.connection === conn && this._catalogState === catalog
+      && this.catalogPlaybackEpoch === epoch && !this._destroyed && !this.isTerminalState();
+    // During a switch the current and staged subscriptions can both consume
+    // associated events (including SAP). Retire only after their owner leaves.
+    const selected = [...this.activeSubscriptions.values()].flatMap(sub =>
+      sub.mediaType === 'video' || sub.mediaType === 'audio'
+        ? [this.catalogTrackFor(sub.trackName, sub.namespace ?? namespaceFields(this.config.namespace), sub.mediaType)]
+        : []);
+    const accompanies = this.dependsOnSelected(catalog, selected);
+    const events = catalog.tracks.filter(t => {
+      if (t.packaging !== 'eventtimeline') return false;
+      try { return accompanies(t); }
+      catch (error) {
+        this.log.warn('Skipping event timeline "%s": %s', t.name, error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    });
+    const keys = new Set(events.map(t => this.initKey(t)));
+    for (const [id, sub] of this.activeSubscriptions) {
+      if (sub.mediaType !== 'eventtimeline' || !sub.namespace || keys.has(identityKey(sub.namespace, sub.trackName))) continue;
+      this.retireMediaSubscription(id, conn);
+      void conn.unsubscribe(varint(id)).catch(() => {});
+    }
+    void this.subscribeEventTimelines(catalog, selected, buildSubscribeOptions(this.config), live, events).catch(err => {
+      if (live()) this.log.warn('Event timeline subscription failed: %s', err instanceof Error ? err.message : String(err));
+    });
+  }
+
+  /** Subscribe the JSON event timelines that accompany the selected media, including
+   * WebVTT and CMSF SAP. These subscriptions, like their aliases, belong to one connection. */
+  private async subscribeEventTimelines(catalog: CatalogState, selected: ReadonlyArray<CatalogTrack | undefined>,
+    subscribeOptions: unknown, live: () => boolean, matching?: readonly CatalogTrack[]): Promise<void> {
+    const dependsOnSelected = this.dependsOnSelected(catalog, selected);
+    const eventTimelineTracks = matching ?? catalog.tracks.filter(
+      (t: CatalogTrack) =>
+        t.packaging === 'eventtimeline' &&
+        dependsOnSelected(t),
+    );
+
+    const conn = this.connection;
+    if (!conn) return;
+    const pending = this.eventRequests.get(conn) ?? new Set<string>();
+    this.eventRequests.set(conn, pending);
+    for (const evtTrack of eventTimelineTracks) {
+      if (!live()) break;
+
+      const fields = trackNamespaceFields(evtTrack, this.config.namespace);
+      const key = identityKey(fields, evtTrack.name);
+      if (pending.has(key) || [...this.activeSubscriptions.values()].some(sub => sub.mediaType === 'eventtimeline'
+        && sub.namespace !== undefined && identityKey(sub.namespace, sub.trackName) === key)) continue;
+      const nsBytes = fields.map(field => this.enc.encode(field));
+      const nameBytes = this.enc.encode(evtTrack.name);
+      // Eventtimeline objects are typically small JSON payloads; LargestObject
+      // ensures we get recent events without waiting for the next group start.
+      const eventTimelineOptions = subscribeOptions ?? { subscriptionFilter: { type: 'LargestObject' as const } };
+      pending.add(key);
+      try {
+        const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventTimelineOptions, {
+          trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'eventtimeline',
+        });
+        this.log.info('Subscribe eventtimeline "%s" (eventType=%s) requestId=%s',
+          evtTrack.name, evtTrack.eventType ?? '(none)', reqIdBigInt);
+      } finally { pending.delete(key); }
+    }
+  }
+
   /** Whether a catalog track depends on one of the selected media tracks. */
   private dependsOnSelected(catalog: CatalogState, selected: ReadonlyArray<CatalogTrack | undefined>): (track: CatalogTrack) => boolean {
     const selectedIdentities = new Set(selected
       .filter((track): track is CatalogTrack => track !== undefined).map(track => this.initKey(track)));
-    return (track: CatalogTrack): boolean => this.catalogTrackAllowed(track, catalog) && (catalog.msfDraft === 'draft-02'
-      ? resolveTrackDependencies(track, catalog.tracks, catalog).some(t => selectedIdentities.has(this.initKey(t)))
-      : track.depends?.some(name => selectedIdentities.has(this.initKey(track, name as string))) === true);
+    return (track: CatalogTrack): boolean => {
+      if (!this.catalogTrackAllowed(track, catalog)) return false;
+      if (catalog.msfDraft !== 'draft-02')
+        return track.depends?.some(name => selectedIdentities.has(this.initKey(track, name as string))) === true;
+      try { return resolveTrackDependencies(track, catalog.tracks, catalog).some(t => selectedIdentities.has(this.initKey(t))); }
+      catch (error) {
+        if (track.packaging === 'eventtimeline' && track.eventType === WEBVTT_EVENT_TYPE) return false;
+        throw error;
+      }
+    };
   }
 
   /**

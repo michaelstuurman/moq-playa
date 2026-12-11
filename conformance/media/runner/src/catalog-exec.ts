@@ -51,6 +51,7 @@ function projectTrack(t: CatalogTrack): Record<string, unknown> {
   // initData is kept by the parser as an inline base64 STRING (never decoded).
   if (t.initData !== undefined) o['initData'] = t.initData;
   if (t.initTrack !== undefined) o['initTrack'] = t.initTrack;
+  if (t.initFromGroup !== undefined) o['initFromGroup'] = numStr(t.initFromGroup);
   if (t.depends !== undefined) o['depends'] = [...t.depends];
   if (t.temporalId !== undefined) o['temporalId'] = numStr(t.temporalId);
   if (t.spatialId !== undefined) o['spatialId'] = numStr(t.spatialId);

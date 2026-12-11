@@ -203,3 +203,5 @@ export type { AudioScheduleObservation, AudioScheduleObserver, AudioScheduleReas
 
 export type { FrameOutputAdapters, FrameOutputContext, FrameOutput } from './config.js';
 export type { AudioProducedTiming, AudioSourcePosition, VideoProducedTiming } from './interfaces.js';
+
+export { SubtitleCues, WEBVTT_EVENT_TYPE, type SubtitleCue } from './webvtt.js';

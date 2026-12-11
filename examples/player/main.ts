@@ -21,6 +21,7 @@ import { MoqtPlayer, PlayerErrorCode, usesMsePath, buildCatalogSelection } from 
 import { MoqtConnection } from '@openmoq/webtransport';
 import { QlogTrace, varint } from '@openmoq/transport';
 import { CATALOG_TRACK_NAME } from '@openmoq/msf';
+import { SubtitleControl } from './subtitles.js';
 import { log } from '../shared/log.js';
 import { namespaceArg as queryNamespaceArg, authority, warmStart, certHash, draftVersion, catalogBootstrap } from '../shared/cert.js';
 import { resolveRelayEndpoint, discoveredRelayUrl } from '../shared/relay-endpoint.js';
@@ -679,6 +680,7 @@ let reconnectCancelled = false; // user pressed Stop during a reconnect loop
 let retryCount = 0;
 let startupDiscovery: AbortController | null = null; // aborts endpoint discovery on Stop
 let startupTransport: AbortController | null = null;
+let subtitlePreference = {key: ''}; // Carried only through automatic retries of this playback.
 let playEpoch = 0;            // bumped by every stopPlayback(); a startPlayback()
                               // that observes a stale epoch must not touch state
 
@@ -714,6 +716,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 /** Tear down and re-tune with bounded backoff. One loop per incident. */
 async function reconnect(reason: string): Promise<void> {
     if (reconnecting || transitioning || !isPlaying) return;
+    const previousSubtitles = subtitlePreference;
     reconnecting = true;
     refreshTrackSelector();
     reconnectCancelled = false;
@@ -731,7 +734,7 @@ async function reconnect(reason: string): Promise<void> {
             try {
                 transitioning = true;
                 loadingSpinner.style.display = '';
-                await withTimeout(startPlayback(), START_ATTEMPT_TIMEOUT_MS, 'tune-in');
+                await withTimeout(startPlayback(undefined, previousSubtitles), START_ATTEMPT_TIMEOUT_MS, 'tune-in');
                 if (reconnectCancelled || !isPlaying) {
                     // A stale completion cannot stop a newer user-owned session.
                     if (playEpoch === attemptEpoch) {
@@ -1368,10 +1371,11 @@ async function prefetchCatalogViaFetch(relayUrl: string, signal: AbortSignal): P
 }
 
 /** Fresh tune-in: connect → catalog → subscribe → play. Re-invokable after stopPlayback(). */
-async function startPlayback(outputSignal?: AbortSignal): Promise<void> {
+async function startPlayback(outputSignal?: AbortSignal, preference = {key: ''}): Promise<void> {
     const epoch = playEpoch;
     await teardownBarrier.wait();
     if (epoch !== playEpoch || outputSignal?.aborted) return;
+    subtitlePreference = preference;
     const transportAbort = new AbortController();
     const abortTransport = () => transportAbort.abort(outputSignal?.reason);
     startupTransport = transportAbort;
@@ -1700,7 +1704,14 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
         }
     });
 
+    const menu = videoEl.ownerDocument?.querySelector<HTMLSelectElement>('#subtitle-select');
+    const textControl = menu ? new SubtitleControl(videoEl, menu, p, subtitlePreference, {
+      pageSnapshotTracks: params.has('subtitlePageTrack') ? params.getAll('subtitlePageTrack').filter(Boolean) : undefined,
+    }) : null;
+    if (textControl) transportAbort.signal.addEventListener('abort', () => textControl.dispose(), {once: true});
+    on('event_timeline', event => textControl?.receive(event));
     on('catalog_received', (e) => {
+        textControl?.update();
         catalogSelection = buildCatalogSelection(e.catalog, { catalogNamespace: namespaceArg });
         log(`Catalog: ${e.catalog.tracks.length} tracks`);
         for (const t of e.catalog.tracks) {
@@ -1716,6 +1727,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     });
 
     on('catalog_updated', (e) => {
+        textControl?.update();
         catalogSelection = buildCatalogSelection(e.catalog, { catalogNamespace: namespaceArg });
         buildTrackSelector(p);
         log('Catalog updated (delta).');
@@ -1776,6 +1788,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     }
 
     on('selection_changed', (e) => {
+        textControl?.update();
         if (e.catalog) catalogSelection = buildCatalogSelection(e.catalog, { catalogNamespace: namespaceArg });
         const adopted = selectionMenus(catalogSelection, e.selection);
         const track = adopted.adoptedVideo ?? adopted.adoptedAudio;
@@ -1784,6 +1797,7 @@ async function startPlaybackAttempt(epoch: number, transportAbort: AbortControll
     });
 
     on('track_subscribed', (e) => {
+        textControl?.update();
         buildTrackSelector(p);
         log(`Subscribed: ${e.trackName} (${e.mediaType}, reqId=${e.requestId})`);
     });

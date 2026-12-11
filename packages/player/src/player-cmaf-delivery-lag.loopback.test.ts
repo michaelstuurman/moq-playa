@@ -7,6 +7,9 @@ import { DeliveryLagDetector } from '@openmoq/playback';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { audioPeer, identity } from '../test-support/audio-selection.js';
 import { MoqtPlayer } from './player.js';
+import { SubtitleControl } from '../../browser/src/subtitles.js';
+import { subtitleElements } from '../../browser/test-support/subtitle-elements.js';
+import { WEBVTT_EVENT_TYPE } from './webvtt.js';
 import type { MediaSourceLike } from './interfaces.js';
 import type { PlayerError } from './errors.js';
 
@@ -14,7 +17,7 @@ const namespace = ['live', 'cmaf-trend'];
 const refs = { catalog: {namespace, name:'catalog'}, high: {namespace, name:'video-high'}, low: {namespace, name:'video-low'} };
 const scale = 90_000n, origin = 9_000_000n, step = 40_000;
 
-async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint } = {}) {
+async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint; subtitles?: boolean; msf02?: boolean } = {}) {
   const wire = audioPeer(options.draft ?? 18), errors: PlayerError[] = [], appends: Array<{name:string|undefined; dts:bigint}> = [];
   const published = new Map<string,{group:bigint;object:bigint}>();
   wire.server.setLargestLocationProvider(id => {
@@ -33,16 +36,19 @@ async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: 
       fed=true;appendEffect?.();
       if(!firstFrame){firstFrame=true;source.onFirstFrame?.();}
     },
+    getTimestampOffset: () => 0,
     getBufferAheadUs(){return fed ? buffer : null;},
     reset(){},endOfStream(){},destroy(){},mediaElement:null,
     onFirstFrame:null,onError:null,onStall:null,
   };
-  const catalog = new TextEncoder().encode(JSON.stringify({version:'1',
+  const catalog = new TextEncoder().encode(JSON.stringify({version:options.msf02 ? 'draft-02' : '1',
     initDataList:[{id:'header',type:'inline',data:Buffer.from(init).toString('base64')}],
-    tracks:[{name:refs.high.name,bitrate:600_000},{name:refs.low.name,bitrate:150_000}].map(track=>({
+    tracks:[...[{name:refs.high.name,bitrate:600_000},{name:refs.low.name,bitrate:150_000}].map(track=>({
       ...track,namespace:namespace.join('/'),role:'video',packaging:'cmaf',codec:'avc1.640028',
       width:640,height:360,renderGroup:1,altGroup:7,isLive:!options.finite,initRef:'header',
-    }))}));
+    })), ...(options.subtitles ? [{name:'subtitles.op47',namespace:namespace.join('/'),role:'subtitle',
+      packaging:'eventtimeline',mimeType:'application/json',eventType:WEBVTT_EVENT_TYPE,lang:'nl',isLive:true,depends:[refs.high.name,refs.low.name]},
+      {name:'low-only',namespace:namespace.join('/'),role:'caption',packaging:'eventtimeline',mimeType:'application/json',eventType:WEBVTT_EVENT_TYPE,lang:'en',isLive:true,depends:[refs.low.name]}] : [])]}));
   const player = new MoqtPlayer({url:'https://cmaf-trend.invalid/moq',namespace,draftVersion:options.draft ?? 18,
     clock:{now:()=>now},catalogBootstrap:'subscribe',reconnectAttempts:0,
     connectionTimeoutMs:5000,cmafBootstrapTimeoutMs:0,livenessTimeoutMs:0,
@@ -262,4 +268,62 @@ describe('CMAF placement callback ownership', () => {
       await f.destroy();
     }
   });
+});
+
+it('keeps already-received captions across a source-paced switch with real MoQ and CMAF placement',async()=>{
+  const f=await fixture({subtitles:true,bufferUs:2_000_000});
+  const dom=subtitleElements(), ref={namespace,name:'subtitles.op47'};
+  const key=f.player.subtitleTracks[0]!.key;
+  const control=new SubtitleControl(dom.video as unknown as HTMLVideoElement,dom.menu as unknown as HTMLSelectElement,f.player,{key});
+  f.player.on('event_timeline', event=>control.receive(event));
+  try {
+    await f.feed(40); const before=f.player.subtitlePlacement!;
+    await f.wire.accept(ref,350n);
+    const start=Number(origin)*1000/Number(scale);
+    await f.wire.send(ref,new TextEncoder().encode(JSON.stringify([{m:start,data:{start,end:start+8000,text:'Blijft staan'}}])),1n);
+    control.update(); const track=dom.created[0]!.track;
+    expect([...track.cues].map(c=>c.text)).toEqual(['Blijft staan']);
+    await f.feed(50,i=>20_000+(i-40)*20_000); await f.commitLower();
+    expect(f.player.subtitlePlacement?.token).not.toBe(before.token);
+    control.update(); expect([...track.cues].map(c=>c.text)).toEqual(['Blijft staan']);
+    expect(f.wire.requests.filter(r=>r.name===ref.name)).toHaveLength(1);
+    expect(f.wire.requests.filter(r=>r.name==='low-only')).toHaveLength(1);
+  } finally { control.dispose(); await f.destroy(); vi.unstubAllGlobals(); }
+});
+
+it('announces a committed switch and follows valid events after a delta adds an unresolved event dependency', async () => {
+  const f=await fixture({draft:22,msf02:true,subtitles:true,bufferUs:2_000_000});
+  const switched: string[]=[], updated: string[][]=[];
+  f.player.on('catalog_updated', event=>updated.push(event.catalog.tracks.map(t=>t.name)));
+  f.player.on('quality_switched', event=>switched.push(event.toTrackName));
+  try {
+    await f.feed(40);
+    const track = {namespace:namespace.join('/'), packaging:'eventtimeline',mimeType:'application/json',isLive:true,eventType:'urn:example:markers'};
+    const tracks = [{...track,name:'orphan',depends:['absent']}, {...track,name:'low-events',depends:[refs.low.name]}];
+    await f.wire.send(refs.catalog,new TextEncoder().encode(JSON.stringify({generatedAt:1,deltaUpdate:[{op:'add',tracks}]})),1n,1n);
+    // MSF-02 validates the whole delta atomically. The old catalog remains authoritative.
+    await f.feed(50,i=>20_000+(i-40)*20_000); await f.commitLower();
+    expect(switched).toEqual([refs.low.name]);
+    expect(f.wire.requests.filter(r=>r.name==='orphan')).toHaveLength(0);
+    expect(f.wire.requests.filter(r=>r.name==='low-events')).toHaveLength(0);
+    expect(f.wire.requests.filter(r=>r.name==='low-only')).toHaveLength(1);
+    expect(updated.flat()).not.toContain('orphan');
+    await f.wire.send(refs.catalog,new TextEncoder().encode(JSON.stringify({generatedAt:2,deltaUpdate:[{op:'add',tracks:[tracks[1]]}]})),1n,2n);
+    expect(updated.at(-1)).toContain('low-events');
+    expect(f.wire.requests.filter(r=>r.name==='low-events')).toHaveLength(1);
+    expect(f.errors.every(e=>e.severity!=='fatal')).toBe(true);
+  } finally { await f.destroy(); }
+});
+
+it('still notifies observers when auxiliary timeline maintenance fails during a committed switch', async () => {
+  const f=await fixture({bufferUs:2_000_000});
+  const switched: string[]=[];
+  f.player.on('quality_switched', event=>switched.push(event.toTrackName));
+  try {
+    await f.feed(40); await f.feed(50,i=>20_000+(i-40)*20_000);
+    const refresh=vi.spyOn(f.player as unknown as {refreshEventTimelines():void}, 'refreshEventTimelines')
+      .mockImplementationOnce(()=>{throw new Error('test timeline unavailable');});
+    await f.commitLower();
+    expect(refresh).toHaveBeenCalled(); expect(switched).toEqual([refs.low.name]);
+  } finally { await f.destroy(); }
 });
