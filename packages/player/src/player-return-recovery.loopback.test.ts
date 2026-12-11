@@ -370,3 +370,56 @@ it('retains the SDK guard on an immediate alias reuse and can recover a later re
     expect(f.appended).toEqual(['video', 'video']); expect(f.updates).toHaveLength(1);
   } finally { await f.close(); }
 });
+
+it('restarts a subscription the relay left open but silent across a return, without waiting for the watchdog', async () => {
+  const f = await fixture([video, audio]);
+  try {
+    const before = f.peer.requests.length;
+    await vi.advanceTimersByTimeAsync(10); // the last objects are older than the withdrawal
+    await f.returned(); // no PUBLISH_DONE: both media subscriptions stay established
+    await f.frame('audio', 51n, 51000); // audio is still fed; video is not
+    await f.accept('catalog'); await f.snapshot();
+    await wire();
+    expect(f.restarts, JSON.stringify(f.errors)).toEqual(['video']);
+    expect(f.peer.requests.slice(before).map(r => r.name).filter(name => name === 'audio')).toEqual([]);
+    expect(f.player.state).toBe('playing');
+  } finally { await f.close(); }
+});
+
+it('keeps playing media when the catalog request after a return is refused', async () => {
+  const f = await fixture();
+  try {
+    await f.returned(); // media keeps running; only the catalog subscription is replaced
+    expect(f.requests('catalog')).toHaveLength(2);
+    await f.peer.server.rejectSubscribe(f.current('catalog'), 4n, 'unavailable'); await wire();
+    await f.frame('video', 51n, 93000);
+    expect(f.player.state, JSON.stringify(f.errors)).toBe('playing');
+    expect(f.media).toEqual(['video', 'video']);
+    expect(f.requests('video')).toHaveLength(1);
+    expect(f.restarts).toEqual([]);
+    expect(f.errors).toEqual(['catalog recovery failed (candidate catalog subscription refused) — active catalog retained, updates stopped']);
+    // The refusal carried no Retry Interval, so another return does not ask again:
+    // the old catalog subscription is gone and updates stay stopped on this session.
+    await f.returned();
+    expect(f.requests('catalog')).toHaveLength(2);
+    await f.frame('video', 52n, 96000);
+    expect(f.player.state).toBe('playing');
+    expect(f.media).toEqual(['video', 'video', 'video']);
+  } finally { await f.close(); }
+});
+
+it('repairs a track the relay ends only after the return was reconciled, once per return', async () => {
+  const f = await fixture([video, audio]);
+  try {
+    await f.withdraw(); await f.frame('video', 51n, 93000); await f.frame('audio', 51n, 51000); await f.announce();
+    await f.accept('catalog'); await f.snapshot();
+    expect(f.requests('video')).toHaveLength(1); expect(f.restarts).toEqual([]); // both still delivered: kept
+    await f.done('video'); // the previous publication ends late
+    expect(f.requests('video'), JSON.stringify(f.errors)).toHaveLength(2);
+    expect(f.requests('audio')).toHaveLength(1);
+    await f.accept('video'); await f.frame('video', 1n, 0);
+    expect(f.player.state).toBe('playing');
+    await f.done('video'); // a relay that keeps ending it is left to the watchdog
+    expect(f.requests('video')).toHaveLength(2);
+  } finally { await f.close(); }
+});

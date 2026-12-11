@@ -666,6 +666,10 @@ interface CatalogSlots {
   publisherCatalogRefusal: { conn: MoqtConnection; code: bigint; interval: bigint; atMs: number } | null;
   /** A paused player adopts metadata but defers output work until play(). */
   deferredPublisherCatalog: CatalogState | null;
+  /** Media tracks that were subscribed when the returned publisher withdrew, and when it did. */
+  publisherReturnWithdrawal: { conn: MoqtConnection; names: Set<string>; atMs: number } | null;
+  /** The media subscriptions a reconciled publisher return left in place because they still looked alive. */
+  publisherReturnSurvivors: { conn: MoqtConnection; ids: Set<bigint> } | null;
   /** Pending catalog-subscribe retry timer; null when none is pending. */
   catalogSubscribeRetryTimer: ReturnType<typeof setTimeout> | null;
   /**
@@ -772,6 +776,8 @@ function createCatalogSlots(): CatalogSlots {
     publisherRefresh: false,
     publisherCatalogRefusal: null,
     deferredPublisherCatalog: null,
+    publisherReturnWithdrawal: null,
+    publisherReturnSurvivors: null,
     catalogSubscribeRetryTimer: null,
     candidateFetchStreams: new Map(),
     catalogBootstrapCoord: null,
@@ -1561,6 +1567,7 @@ export class MoqtPlayer {
   private readonly publisherWatches = new WeakMap<MoqtConnection, {
     id: Promise<bigint | null>;
     withdrawn: Map<string, Set<string>>;
+    withdrawnAtMs: Map<string, number>;
     releasePublish: () => void;
   }>();
 
@@ -1570,7 +1577,7 @@ export class MoqtPlayer {
     const rejectPublish: MoqtConnection['onPublish'] = conn.draftVersion === 14 && !conn.onPublish
       ? pub => { void conn.rejectSubscribe(pub.requestId, 4n, 'Uninterested').catch(() => {}); } : undefined;
     if (rejectPublish) conn.onPublish = rejectPublish;
-    this.publisherWatches.set(conn, { withdrawn: new Map(),
+    this.publisherWatches.set(conn, { withdrawn: new Map(), withdrawnAtMs: new Map(),
       releasePublish: () => { if (conn.onPublish === rejectPublish) delete conn.onPublish; },
       id: conn.subscribeNamespace(encodeNamespace(this.config.namespace, this.enc), varint(1n)).catch(() => null) });
   }
@@ -1609,6 +1616,7 @@ export class MoqtPlayer {
     if (withdrawn) {
       watch.withdrawn.set(key, new Set(this.publisherRecoveryTracks()
         .filter(track => sameNamespaceFields(track.namespace, fields)).map(track => track.trackName)));
+      watch.withdrawnAtMs.set(key, performance.now());
       return;
     }
     const waiting = this.publisherCatalogWait;
@@ -1619,8 +1627,9 @@ export class MoqtPlayer {
       this.cancelCatalogBootstrap();
       if (this.mediaRecoveryOwnsConnection(conn)) void this.subscribeCatalog(conn).catch(() => {});
     }
-    const silent = watch.withdrawn.get(key);
+    const silent = watch.withdrawn.get(key), withdrawnAtMs = watch.withdrawnAtMs.get(key);
     watch.withdrawn.delete(key); // Consume before dispatch: at most one replacement per announcement.
+    watch.withdrawnAtMs.delete(key);
     // Only a withdrawal followed by a return on this watch proves a new
     // publication. Bootstrap, injected catalogs and child namespaces keep
     // their existing discovery policy.
@@ -1633,6 +1642,11 @@ export class MoqtPlayer {
             : role === 'video' ? this.qualityController?.currentVideoTrack : this.qualityController?.currentAudioTrack;
           return track?.isLive;
         })) {
+      // A second return before the first is reconciled keeps the earliest withdrawal.
+      const earlier = this.catalogSlots.publisherReturnWithdrawal;
+      this.catalogSlots.publisherReturnWithdrawal = earlier?.conn === conn
+        ? { conn, names: new Set([...earlier.names, ...silent]), atMs: earlier.atMs }
+        : { conn, names: new Set(silent), atMs: withdrawnAtMs ?? performance.now() };
       await this.refreshReturnedPublisher(conn);
       return;
     }
@@ -2484,6 +2498,7 @@ export class MoqtPlayer {
           try {
             this.emitter.emit('track_unsubscribed', { type: 'track_unsubscribed', trackName: sub!.trackName, reason: terminal.reason });
           } finally { terminal.completeMse(); }
+          this.repairLateTrackEnd(conn, id);
         };
         const pending = terminal.whenIdle();
         if (pending) void pending.then(finish).catch(error => {
@@ -2905,12 +2920,55 @@ export class MoqtPlayer {
     }
   }
 
+  /**
+   * A relay may leave a subscription open across a publisher's withdrawal and
+   * return without ever feeding it again. One that has delivered nothing since
+   * the withdrawal is restarted now, as every subscribed track was before a
+   * return refreshed the catalog; one that has delivered is left to the
+   * ordinary watchdog.
+   */
+  private restartSilentReturnSurvivors(conn: MoqtConnection): void {
+    const withdrawal = this.catalogSlots.publisherReturnWithdrawal;
+    this.catalogSlots.publisherReturnWithdrawal = null;
+    if (!withdrawal || withdrawal.conn !== conn || !this.mediaRecoveryOwnsConnection(conn)) return;
+    for (const track of this.collectLivenessTracks()) {
+      const sub = this.activeSubscriptions.get(track.requestId);
+      if (!sub || !withdrawal.names.has(track.trackName)) continue;
+      const wire = conn.session.getSubscription(track.requestId);
+      if (!wire || wire.isTerminated) continue;
+      const last = this.livenessMonitor?.lastArrivalForRequest(track.requestId);
+      if (last !== undefined && last >= withdrawal.atMs) continue;
+      const fields = sub.namespace ?? namespaceFields(this.config.namespace);
+      void this.handleTrackStarvation(track, 0, 0, fields);
+    }
+  }
+
+  /**
+   * A relay may end the previous publication's tracks only after it has
+   * announced the publisher's return, when the return has been reconciled
+   * around subscriptions that still looked alive. With the publisher present
+   * there is no later return to wait for, so the hole such a survivor leaves
+   * is repaired when it ends. A subscription made since is not a survivor:
+   * its end is an ordinary one.
+   */
+  private repairLateTrackEnd(conn: MoqtConnection, requestId: bigint): void {
+    const survivors = this.catalogSlots.publisherReturnSurvivors, state = this._catalogState;
+    if (!survivors || survivors.conn !== conn || !survivors.ids.delete(requestId)) return;
+    if (!state || !this.mediaRecoveryOwnsConnection(conn) || this._destroyed || this.isTerminalState()) return;
+    // A withdrawal that has not been followed by a return yet: that return repairs.
+    if (this.publisherWatches.get(conn)?.withdrawn.has(JSON.stringify(namespaceFields(this.config.namespace)))) return;
+    this.adoptUpdatedCatalog(state, true);
+  }
+
   /** A new baseline is independently decodable, even when its bytes are
    * identical. Check wire ownership before deciding which outputs need it. */
   private reconcileReturnedPublisher(state: CatalogState): void {
     const conn = this.connection;
     if (!this.mediaRecoveryOwnsConnection(conn)) return;
     this._catalogState = state;
+    // Only the reconciliation of a return itself names survivors; a repair that
+    // runs this again must not adopt the subscriptions made since.
+    const survivors = this.catalogSlots.publisherReturnWithdrawal?.conn === conn ? new Set<bigint>() : null;
     const sw = this.pendingVideoSwitch;
     if (sw) {
       // The switch owns both its pending request and a possible rollback.
@@ -2929,18 +2987,24 @@ export class MoqtPlayer {
       const pending = !wire && sub.trackAlias === null && this.pendingMediaSubs.has(id);
       const declared = this.catalogTrackFor(sub.trackName, sub.namespace ?? namespaceFields(this.config.namespace));
       if (((wire && !wire.isTerminated) || pending) && !this.terminalMediaSubscriptions.has(sub)
-          && declared && this.catalogTrackAllowed(declared, state)) continue;
+          && declared && this.catalogTrackAllowed(declared, state)) {
+        if (wire && (sub.mediaType === 'video' || sub.mediaType === 'audio')) survivors?.add(id);
+        continue;
+      }
       this.retireMediaSubscription(id, conn);
       if (wire && !wire.isTerminated) void conn.unsubscribe(id).catch(() => {});
     }
+    if (survivors) this.catalogSlots.publisherReturnSurvivors = { conn, ids: survivors };
     const ownedMedia = state.tracks.some(t => (t.role === 'audio' || t.role === 'video')
       && this.returnTrackOwned(conn, trackNamespaceFields(t, this.config.namespace), t.name));
     // With no surviving output the encoding and the source clock may both
     // restart. Share the catalog replacement path, including its delivery
     // watchdog. Otherwise repair only holes, keeping healthy media ticking.
     if (!this.activeSubscriptions.size && !ownedMedia) {
+      this.catalogSlots.publisherReturnWithdrawal = null;
       this.startCatalogReselection(true);
     } else {
+      this.restartSilentReturnSurvivors(conn);
       const current = () => this.mediaRecoveryOwnsConnection(conn) && this._catalogState === state;
       void this.subscribeToMediaTracks(state, current, this._selection.video ?? undefined, 'publisher-return').catch(error => {
         if (current()) this.failCatalogPlayback(createPlayerError('fatal', 'catalog', PlayerErrorCode.LOAD_FAILED,
@@ -6233,6 +6297,8 @@ export class MoqtPlayer {
     this.catalogSlots.publisherCatalogRefusal = null;
     this.catalogSlots.publisherRefresh = false;
     this.catalogSlots.deferredPublisherCatalog = null;
+    this.catalogSlots.publisherReturnWithdrawal = null;
+    this.catalogSlots.publisherReturnSurvivors = null;
     this.bootstrapGeneration += 1;
     if (this.catalogSlots.catalogSubscribeRetryTimer !== null) {
       clearTimeout(this.catalogSlots.catalogSubscribeRetryTimer);
@@ -10762,7 +10828,10 @@ export class MoqtPlayer {
   private failCatalogRecovery(reason: string): void {
     const returned = this.catalogSlots.publisherRefresh && this.catalogSlots.catalogRecovery?.conn;
     if (!this.retireCatalogRecovery()) return;
-    if (returned) this.watchMissingPublisherOutputs(returned);
+    if (returned) {
+      this.watchMissingPublisherOutputs(returned);
+      this.restartSilentReturnSurvivors(returned);
+    }
     this.emitError(createPlayerError(
       'degraded', 'catalog', PlayerErrorCode.CATALOG_DELTA_ERROR,
       `catalog recovery failed (${reason}) — active catalog retained, updates stopped`,
@@ -13710,7 +13779,7 @@ export class MoqtPlayer {
       clearCatalogState: () => { if (slots) { slots.catalogTrackAlias = null; slots.catalogRequestId = null; } },
       onAliasResolved: (alias) => { this.replayPendingObjects(alias, conn); },
       onMediaTerminalDrain: (id, _sub, status, reason) => this.registerMediaTerminal(conn, id, this.activeSubscriptions.get(id), status, reason),
-      onPublishDone: (_requestId, trackName, _trackAlias, statusCode, errorReason) => {
+      onPublishDone: (requestId, trackName, _trackAlias, statusCode, errorReason) => {
         // TOO_FAR_BEHIND means the subscriber fell behind the live edge —
         // resubscribe from the current position instead of giving up; the relay
         // sends fresh data from live. The wire value is VERSION-SPECIFIC: draft-18
@@ -13731,6 +13800,7 @@ export class MoqtPlayer {
           trackName,
           reason: errorReason,
         });
+        this.repairLateTrackEnd(conn, requestId);
       },
       onMediaSubscribeOk: (requestId, _trackName, _mediaType, largest) => {
         const accepted = this.activeSubscriptions.get(requestId);
