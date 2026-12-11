@@ -101,6 +101,8 @@ interface LivenessRestart {
   waitingForMedia?: boolean;
   wake?: () => void;
   announced?: boolean;
+  /** Restart of a subscription that outlived a publisher's return: retried like a starved track. */
+  survivor?: boolean;
   track: LivenessTrack;
   attempts: number;
   active: boolean;
@@ -2926,6 +2928,10 @@ export class MoqtPlayer {
    * the withdrawal is restarted now, as every subscribed track was before a
    * return refreshed the catalog; one that has delivered is left to the
    * ordinary watchdog.
+   *
+   * A healthy subscription that happened to receive nothing between the
+   * withdrawal and this point is restarted as well: silence over so short a
+   * time cannot be told from a dead route. That costs one resubscription.
    */
   private restartSilentReturnSurvivors(conn: MoqtConnection): void {
     const withdrawal = this.catalogSlots.publisherReturnWithdrawal;
@@ -2939,7 +2945,7 @@ export class MoqtPlayer {
       const last = this.livenessMonitor?.lastArrivalForRequest(track.requestId);
       if (last !== undefined && last >= withdrawal.atMs) continue;
       const fields = sub.namespace ?? namespaceFields(this.config.namespace);
-      void this.handleTrackStarvation(track, 0, 0, fields);
+      void this.handleTrackStarvation(track, 0, 0, fields, undefined, true);
     }
   }
 
@@ -16205,6 +16211,7 @@ export class MoqtPlayer {
     healthyForMs: number,
     announced?: readonly string[],
     replacement?: readonly string[],
+    survivor = false,
   ): Promise<void> {
     const connection = this.connection;
     if (!this.mediaRecoveryOwnsConnection(connection)) return;
@@ -16224,7 +16231,7 @@ export class MoqtPlayer {
       if (restart) restart.cancelled = true;
       const output = this.selectedOutputOwners.get(track.mediaType);
       const generation = this.bootstrapGeneration;
-      restart = { track, announced: !!announced, waitingForMedia: replacement !== undefined, attempts: 0, active: false, cancelled: false, connection,
+      restart = { track, announced: !!announced, survivor, waitingForMedia: replacement !== undefined, attempts: 0, active: false, cancelled: false, connection,
         namespace, mediaType: track.mediaType, trackName: track.trackName,
         requestId: track.requestId, refusal: null, failure: null,
         ownsOutput: () => this.bootstrapGeneration === generation
@@ -16310,7 +16317,10 @@ export class MoqtPlayer {
         }
         // REQUEST_ERROR Retry Interval 0 advises against retrying as sent
         // (draft18 §10.6, draft22 §9.4). Do not turn it into a fresh incident.
-        if (announced) {
+        // A survivor of a publisher's return is the exception to the single
+        // attempt: a relay may bind its first replacement to the publication
+        // that is ending and end it too, so it climbs the ordinary ladder.
+        if (announced && !restart.survivor) {
           const refusal = restart.refusal as LivenessRestart['refusal'];
           if (!restart.failure && refusal?.errorCode === (connection.draftVersion === 14 ? 4n : BigInt(RequestError.DOES_NOT_EXIST)))
             await this.waitForTrackArrival(refusal.atMs, this.config.publisherWaitMs! - (performance.now() - refusal.atMs), restart, true);
