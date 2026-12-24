@@ -132,21 +132,14 @@ export interface ConnectionConfig {
   readonly connectionTimeoutMs?: number;
 
   /**
-   * Number of reconnection attempts before giving up. Default: 3.
-   * Set to 0 to disable automatic reconnection.
+   * Accepted for compatibility; has no effect. Default: 3.
    */
   readonly reconnectAttempts?: number;
 
-  /**
-   * Base delay in milliseconds between reconnection attempts. Default: 1_000.
-   */
+  /** Accepted for compatibility; has no effect. Default: 1_000. */
   readonly reconnectDelayMs?: number;
 
-  /**
-   * Backoff strategy for reconnection delays. Default: 'exponential'.
-   * - `'linear'`: delay = reconnectDelayMs * attempt
-   * - `'exponential'`: delay = reconnectDelayMs * 2^(attempt-1)
-   */
+  /** Accepted for compatibility; has no effect. Default: 'exponential'. */
   readonly reconnectBackoff?: 'linear' | 'exponential';
 
   /**
@@ -271,11 +264,29 @@ export interface PlaybackTuningConfig {
   readonly maxBufferDepth?: number;
 
   /**
-   * Delivery timeout in milliseconds to request from the publisher.
-   * If set, included as DELIVERY_TIMEOUT parameter in SUBSCRIBE.
-   * @see draft-ietf-moq-transport-16 §9.2.2.2 (DELIVERY_TIMEOUT)
+   * Object delivery timeout in milliseconds. If omitted, the player sends no
+   * DELIVERY_TIMEOUT (drafts 14 and 16) or OBJECT_DELIVERY_TIMEOUT (draft 18 and later).
+   * Applies to media subscriptions, including switches, recovery and handover,
+   * and to media and event timelines. The player excludes catalog and init
+   * subscriptions, FETCH requests and the seek-to-live bridge.
+   * A short timeout can cause a relay to reset streams or drop datagrams,
+   * losing late media or timeline updates.
+   * @see draft-ietf-moq-transport-16 §9.2.2.2 and draft-ietf-moq-transport-18 §10.2.4
    */
   readonly deliveryTimeoutMs?: number;
+
+  /**
+   * Subgroup delivery timeout in milliseconds. Set a positive safe integer
+   * or validation throws RangeError. The player requests SUBGROUP_DELIVERY_TIMEOUT
+   * on draft 18 and later. If omitted or on earlier drafts, it sends no such parameter.
+   * Applies to media subscriptions, including switches, recovery and handover,
+   * and to media and event timelines. The player excludes catalog and init
+   * subscriptions, FETCH requests and the seek-to-live bridge.
+   * A short timeout can cause a relay to reset streams or drop datagrams,
+   * losing late media or timeline updates.
+   * @see draft-ietf-moq-transport-18 §8 and §10.2.3
+   */
+  readonly subgroupDeliveryTimeoutMs?: number;
 
   /**
    * Subscriber priority for media subscriptions. Range 0-255, lower = higher priority.
@@ -306,7 +317,10 @@ export interface PlaybackTuningConfig {
 
   /**
    * Subscription filter for media track subscriptions.
-   * Default: omitted (unfiltered — publisher sends all objects).
+   * Live tracks default to NextGroupStart and finite tracks to AbsoluteStart
+   * at group 0, object 0. Warm starts and continuing live handovers use
+   * LargestObject by default. A video switch can choose its own start group.
+   * Recovery resubscriptions use the live or finite default.
    * @see draft-ietf-moq-transport-16 §5.1.2 (Subscription Filters)
    * @see draft-ietf-moq-transport-16 §9.2.2.5 (SUBSCRIPTION_FILTER parameter)
    */
@@ -603,6 +617,9 @@ export interface RecoveryConfig {
   /**
    * Maximum delivery-restart attempts per starvation incident before
    * escalating to a fatal MEDIA_STARVED error. Default: 3.
+   * Also bounds catalog feed recoveries with a counter separate from media tracks,
+   * even when livenessTimeoutMs is 0. Catalog exhaustion emits a degraded error
+   * and retains the catalog; it does not emit MEDIA_STARVED.
    */
   readonly livenessMaxRestarts?: number;
 
@@ -615,6 +632,10 @@ export interface RecoveryConfig {
   /**
    * Uninterrupted healthy delivery for this long resets the restart
    * budget. Default: 30_000.
+   * The separate catalog recovery budget resets after this much live uptime
+   * from adoption to PUBLISH_DONE receipt, excluding preparation and drain time,
+   * even when livenessTimeoutMs is 0. Exhaustion retains the catalog with a
+   * degraded error rather than MEDIA_STARVED.
    */
   readonly livenessHealthyResetMs?: number;
 }
@@ -1097,6 +1118,12 @@ export function validateConfig(config: MoqtPlayerConfig): void {
   // deliveryTimeoutMs: > 0 if set
   if (config.deliveryTimeoutMs !== undefined && config.deliveryTimeoutMs <= 0) {
     throw new RangeError(`deliveryTimeoutMs must be > 0, got ${config.deliveryTimeoutMs}`);
+  }
+
+  // subgroupDeliveryTimeoutMs: a positive integer if set (milliseconds on the wire)
+  if (config.subgroupDeliveryTimeoutMs !== undefined
+      && (!Number.isSafeInteger(config.subgroupDeliveryTimeoutMs) || config.subgroupDeliveryTimeoutMs <= 0)) {
+    throw new RangeError(`subgroupDeliveryTimeoutMs must be a positive integer, got ${config.subgroupDeliveryTimeoutMs}`);
   }
 
   // targetLatencyMs: > 0 if set

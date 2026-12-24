@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MoqtConnection, catToken } from '@openmoq/webtransport';
 import { LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, readCmafObjectSamples, serializeLocmafObject } from '@openmoq/locmaf';
@@ -131,6 +132,7 @@ async function fixture(sameSize = false) {
   };
   server.onSubscribe = (id, ns, name) => { trace.push({ kind: 'SUBSCRIBE', id, name: dec.decode(name), namespace: ns.map(field => dec.decode(field)) }); subscriptions.push({ id, namespace: ns.map(field => dec.decode(field)), name: dec.decode(name) }); };
   server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, subscriptions)) return;
     if (message.fetch.fetchType !== 1)
       throw new Error('standalone FETCH required');
     expect(message.fetch.trackNamespace.map(field => dec.decode(field))).toEqual(namespace);
@@ -161,7 +163,7 @@ async function fixture(sameSize = false) {
   }
   function payload(name: string, group: bigint, id: bigint, pts: bigint) {
     const kind = role(name), key = name + '/' + group;
-    const state = wireStates.get(key) ?? new LocmafGroupState(), encoder = wireEncoders.get(key) ?? new LocmafEncoder();
+    const state = wireStates.get(key) ?? new LocmafGroupState(), encoder = wireEncoders.get(key) ?? new LocmafEncoder({ version: '0.3' });
     wireStates.set(key, state);
     wireEncoders.set(key, encoder);
     const bytes = buildChunk({ trackId: kind === 'video' ? 1 : 2, bmdt: pts, samples: [{ duration: 2000, size: 4, flags: id === 0n ? SYNC_FLAGS : NON_SYNC_FLAGS }], mdat: Uint8Array.of(marker(name), Number(id), 3, 4) });

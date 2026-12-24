@@ -37,7 +37,7 @@ import {
   MoqtPlayer, QualityController, TypedEmitter, checkSupport, usesMsePath,
   composeSelection, selectionIntentFromConfig, PlayerErrorCode, buildCatalogSelection,
 } from '@openmoq/player';
-import type { AudioSelectionOptions, AudioTimelineReference, FrameOutput, FrameOutputContext, MediaSelectionOptions, MediaTimelineReference, LocmafDecoding, MediaSelectionSnapshot, MoqtPlayerConfig, SupportReport, TrackIdentity, VideoPresentation } from '@openmoq/player';
+import type { AudioSelectionOptions, AudioTimelineReference, FrameOutput, FrameOutputContext, MediaSelectionOptions, MediaTimelineReference, LocmafDecoding, MediaSelectionSnapshot, MoqtPlayerConfig, SupportReport, TrackIdentity, VideoPresentation, VideoRendererLike } from '@openmoq/player';
 import { MoqtConnection } from '@openmoq/webtransport';
 import {
   AudioAlignedClock,
@@ -88,14 +88,16 @@ export class Player {
   /** Player version (set at build time). */
   static readonly version = '0.7.0';
 
-  /** Check if the current browser supports MoQ playback. */
+  /** Check if the current browser supports MoQ playback: WebTransport in a secure context and a decoder. */
   static isSupported(): boolean {
-    return checkSupport().supported;
+    return Player.checkSupport().supported;
   }
 
-  /** Detailed capability report. */
+  /** Detailed capability report. This player connects only over WebTransport. */
   static checkSupport(): SupportReport {
-    return checkSupport();
+    const report = checkSupport();
+    if (report.transport === 'webtransport') return report;
+    return { ...report, supported: false, reason: 'WebTransport in a secure context is required' };
   }
 
   // ─── Internals ───────────────────────────────────────────────────
@@ -138,6 +140,7 @@ export class Player {
   private renderer: CanvasRenderer | null = null;
   private audioCtx: AudioContext | null = null;
   private _prepareAudioPromise: Promise<void> | null = null;
+  private audioPreparationPending = false;
 
   // State
   private _state: PlayerState = 'idle';
@@ -151,11 +154,28 @@ export class Player {
   private acceptedView: string | null = null;
   private audioReferences = new Map<string, TrackIdentity>();
   private audioIndexes: readonly (string | null)[] = [];
+  private qualityCalls = new Set<{ id: string; done: Promise<boolean> }>();
   private _autoQuality: boolean;
   private _volume: number;
   private _muted: boolean;
   private _duration: number | undefined;
+  private _isLive: boolean | undefined;
+  private catalogReady = false;
+  // Keep ready readback stable while reentrant selections commit their final value.
+  private readyLiveness: boolean | undefined;
+  private reportedLiveness: boolean | undefined;
+  private reportedLevels = '';
+  private reportedAudioTracks = '';
+  private liveTracks = new Map<string, CatalogTrack>();
   private _currentTime = 0;
+  private clockAt: number | null = null;
+  private clockOutput: VideoRendererLike | null = null;
+  private readonly presentedOutputs = new WeakSet<VideoRendererLike>();
+  private clockVideo = true;
+  private clockStalled = false;
+  private clockTimeline = false;
+  private elementOffset: number | null = 0;
+  private clockTransition = 0;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
 
   // ─── Constructor ─────────────────────────────────────────────────
@@ -277,10 +297,17 @@ export class Player {
   get activeMediaType(): 'canvas' | 'video' | null { return this._activeMediaType; }
 
   /**
-   * Playback position in ms, sampled on access without waiting for an animation
-   * frame. An owned seek holds its target until media output establishes the
-   * new position. Other playback samples the active video or elapsed playback
-   * time while playing, retaining the last value otherwise.
+   * Position in milliseconds, sampled on access. Seek-owned or mapped media
+   * time wins. LOC with an applicable video timeline holds until mapping is
+   * available; an empty or broken index may hold indefinitely. Origins differ,
+   * so the first mapped value can jump, including backwards.
+   * Otherwise LOC video estimates 1× eligible playing time after its first
+   * drawn frame, holding during pause and detected stalls. Hidden reads still
+   * return an elapsed estimate, not proof of drawing. Audio-only LOC starts at
+   * play(), without detecting audio startup buffering. CMAF uses element time.
+   * Output changes carry the accumulated value. Custom renderers must report
+   * their first successful draw through onFirstFrame; no timeout substitutes.
+   * Apps needing total elapsed playing time should keep their own clock.
    */
   get currentTime(): number {
     if (this.presentationRetired) return this._currentTime;
@@ -289,9 +316,11 @@ export class Player {
     const owned = this.engine.playbackPositionMs;
     if (this.presentationRetired) return this._currentTime;
     if (typeof owned === 'number') {
+      this.clockAt = null;
       if (Number.isFinite(owned) && owned >= 0) this._currentTime = owned;
       return this._currentTime;
     }
+    this.syncClock();
     if (this._state !== 'playing') return this._currentTime;
 
     // Legacy playback uses the active native sink only while playing.
@@ -301,10 +330,17 @@ export class Player {
       : (this._activeMediaType ?? (this.strategy === 'webcodecs' ? 'canvas' : 'video')) === 'video';
     let sampled: number;
     if (videoIsActive && this.videoElement) {
-      try { sampled = this.videoElement.currentTime * 1000; }
+      try {
+        sampled = this.videoElement.currentTime * 1000;
+        if (Number.isFinite(sampled) && sampled >= 0) {
+          this.elementOffset ??= this._currentTime - sampled;
+          sampled += this.elementOffset;
+        }
+      }
       catch { return this._currentTime; }
     } else {
-      sampled = this.engine.stats.playbackDurationMs;
+      this.sampleClock();
+      sampled = this._currentTime;
     }
     if (!this.presentationRetired && this._state === 'playing' && Number.isFinite(sampled) && sampled >= 0) {
       this._currentTime = sampled;
@@ -319,11 +355,27 @@ export class Player {
     return this.presentationRetired ? null : observation;
   }
 
-  /** Stream duration in ms, or undefined for live. */
+  /** Whether the planned selection at ready, then adopted video or audio, is live. Undefined before catalog acceptance.
+   * Empty or unresolved selections retain the last known value.
+   * Retains its last value after destroy; no further livechange events are emitted. */
+  get isLive(): boolean | undefined { return this.readyLiveness ?? this._isLive; }
+
+  /** Catalog track duration, otherwise the last timeline entry's media PTS, in ms.
+   * Defined for live streams with timeline entries; undefined without either. */
   get duration(): number | undefined { return this._duration; }
 
   /** Whether the current timeline covers the selected media identities. */
   get seekable(): boolean { return this.engine.seekable; }
+
+  /**
+   * Earliest indexed media time (ms) with a floor entry for every selected track.
+   * With accessibleWindowTime, each floor and its group's first indexed Object
+   * must both be in the window. Without a common start this returns undefined,
+   * even when seekable still reports coverage. The relay may have evicted older media.
+   * Recheck periodically and on durationchange. There is no dedicated event.
+   * @see draft-ietf-moq-msf-02 §5.2.45 and §7
+   */
+  get seekableStart(): number | undefined { return this.engine.seekableStart; }
 
   /** Current volume (0–1). */
   get volume(): number { return this._volume; }
@@ -411,9 +463,10 @@ export class Player {
    * In 'gesture' mode, audio stays deferred until prepareAudio()/unmute().
    */
   play(): void {
+    if (this.engine.state === 'error' || this.engine.state === 'ended') throw new Error('Cannot play after playback terminated');
     // Idempotent while playing: autoplay and an explicit play() after load()
     // must not race into a playing → playing transition.
-    if (this._state === 'playing') return;
+    if (this._state === 'playing') { this.clockStalled = false; this.syncClock(); return; }
     if (this.options.audioActivation !== 'gesture') {
       this.ensureAudioContext();
     }
@@ -422,12 +475,14 @@ export class Player {
     this.timeCtrl?.start();
     this.startStatsTimer();
     this.setState('playing');
+    this.clockStalled = false; this.syncClock();
     this.emitter.emit('play', {});
   }
 
   /** Pause playback (REQUEST_UPDATE forward:0). */
   pause(): void {
     this._currentTime = this.currentTime;
+    this.clockAt = null; this.clockStalled = false;
     this.engine.pause();
     this.renderer?.stop();
     this.timeCtrl?.stop();
@@ -450,6 +505,20 @@ export class Player {
   }
 
   /**
+   * Move live playback to the newest received media; no timeline is needed.
+   * False when not playing live or nothing newer is available. A move emits
+   * seeking, then seeked once the video element lands.
+   */
+  jumpToLive(): boolean {
+    if (this.presentationRetired || this._state !== 'playing' || !this.engine.jumpToLive()) return false;
+    this.emitter.emit('seeking', { targetTime: this.currentTime });
+    const seeked = () => { if (!this.presentationRetired) this.emitter.emit('seeked', { currentTime: this.currentTime }); };
+    if (this.videoElement?.seeking) this.videoElement.addEventListener('seeked', seeked, { once: true });
+    else seeked();
+    return true;
+  }
+
+  /**
    * Set quality level by index, or 'auto' for ABR.
    *
    * When a number is passed, ABR is disabled and the engine switches
@@ -468,8 +537,15 @@ export class Player {
     this._autoQuality = false;
     this.engine.setAutoQuality(false);
     const level = this._levels[levelIndex]!;
-    await this.engine.selectVideoTrack(level.namespace === undefined ? level.trackName
-      : { name: level.trackName, namespace: [...level.namespace] }, 'manual');
+    let settle!: (accepted: boolean) => void;
+    const call = { id: level.id!, done: new Promise<boolean>(resolve => { settle = resolve; }) };
+    this.qualityCalls.add(call);
+    try {
+      await this.engine.selectVideoTrack(level.namespace === undefined ? level.trackName
+        : { name: level.trackName, namespace: [...level.namespace] }, 'manual');
+      settle(true);
+    } catch (error) { settle(false); throw error; }
+    finally { this.qualityCalls.delete(call); }
   }
 
   /** Set audio track by index. */
@@ -546,28 +622,38 @@ export class Player {
 
   /** Mute audio. */
   mute(): void {
+    if (this.presentationRetired) return;
     this._muted = true;
     this.applyVolumeState();
+    if (this.presentationRetired) return;
     this.emitter.emit('volumechange', { volume: this.volume, muted: this.muted });
   }
 
   /**
    * Unmute audio. If audio has not been prepared yet (audioActivation: 'gesture'),
-   * this creates the AudioContext and activates the deferred audio output.
+   * this creates the AudioContext. `muted` reflects the latest call at once.
+   * Audio activates when the context resumes; the promise resolves when audio
+   * is ready, even if a later call mutes it. Preparation failures still reject.
    * **Call from a user gesture** to satisfy browser autoplay policy.
    */
   async unmute(): Promise<void> {
-    await this.prepareAudio();
     if (this.presentationRetired) return;
     this._muted = false;
     this.applyVolumeState();
-    this.emitter.emit('volumechange', { volume: this.volume, muted: this.muted });
+    if (this.presentationRetired) return;
+    try {
+      this.emitter.emit('volumechange', { volume: this.volume, muted: this.muted });
+    } finally {
+      // Observer failures must not discard the gesture's audio activation.
+      await this.prepareAudio();
+    }
   }
 
   /**
-   * Toggle mute on/off. On first unmute with audioActivation: 'gesture',
-   * creates the AudioContext (async). Returns a Promise — safe to ignore
-   * if you don't need to await audio readiness.
+   * Toggle mute on/off; `muted` reflects the latest call at once.
+   * On unmute, audio activates when the context resumes and the promise
+   * resolves when audio is ready, even if a later call mutes it.
+   * The mute branch resolves immediately. Preparation failures still reject.
    */
   async toggleMute(): Promise<void> {
     if (this._muted) {
@@ -587,18 +673,26 @@ export class Player {
    *
    * **Call from a user gesture** to satisfy browser autoplay policy.
    *
-   * Safe to call multiple times — returns the same promise if already in progress.
+   * Calls in progress share activation but retry resume within the new call.
    * Retries on failure (does not latch on rejected resume).
    */
   async prepareAudio(): Promise<void> {
     if (this.presentationRetired) return;
     if (this._activeMediaType === 'video' && !this.webAudioRequired) return;
 
-    if (this._prepareAudioPromise) return this._prepareAudioPromise;
+    if (this._prepareAudioPromise) {
+      const preparation = this._prepareAudioPromise;
+      // A fresh gesture must reach resume even while an earlier call is pending.
+      if (this.audioPreparationPending && this.audioCtx) await this.audioCtx.resume();
+      return preparation;
+    }
 
+    this.audioPreparationPending = true;
     this._prepareAudioPromise = (async () => {
       this.ensureAudioContext();
       await this.audioCtx!.resume();
+      if (this.presentationRetired) return;
+      this.applyVolumeState();
       if (this.presentationRetired) return;
 
       // Activate deferred audio output — real WebAudioOutput starts receiving data.
@@ -622,6 +716,8 @@ export class Player {
       // Reset so next call retries instead of returning a rejected promise
       this._prepareAudioPromise = null;
       throw err;
+    } finally {
+      this.audioPreparationPending = false;
     }
   }
 
@@ -656,6 +752,7 @@ export class Player {
   /** Destroy the player and release all resources. */
   destroy(): Promise<void> {
     if (this.destroyWork) return this.destroyWork;
+    this.sampleClock(); this.clockAt = null; this.clockStalled = false;
     this.presentationRetired = true;
     let resolve!: () => void, reject!: (error: unknown) => void;
     const work = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
@@ -861,6 +958,30 @@ export class Player {
       Object.assign(base, opts.moqtPlayerConfig);
     }
 
+    const createRenderer = base.createRenderer, createFrameOutput = base.createFrameOutput, player = this;
+    if (createRenderer) Object.assign(base, { createRenderer: function(this: MoqtPlayerConfig) {
+      const output = Reflect.apply(createRenderer, this, []); player.setClockOutput(output); return output;
+    } });
+    if (createFrameOutput) Object.assign(base, { createFrameOutput: (context: Readonly<FrameOutputContext>): FrameOutput => {
+      const output = createFrameOutput(context);
+      if (output === null || typeof output !== 'object' || 'then' in output) return output;
+      const prototype = Object.getPrototypeOf(output);
+      const fields: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(output);
+      if (prototype !== null && prototype !== Object.prototype) return output;
+      for (const key of ['onAdopt', 'onRetire'] as const) {
+        const field = fields[key];
+        if (field && (!('value' in field) || field.value !== undefined && typeof field.value !== 'function')) return output;
+      }
+      const adopt = fields.onAdopt?.value as FrameOutput['onAdopt'], retire = fields.onRetire?.value as FrameOutput['onRetire'];
+      fields.onAdopt = { ...fields.onAdopt, value: (state: Parameters<NonNullable<FrameOutput['onAdopt']>>[0]) => {
+        const result = adopt?.call(output, state);
+        if (context.video) this.setClockOutput(output.renderer ?? null);
+        this.syncClock();
+        return result;
+      } };
+      fields.onRetire = { ...fields.onRetire, value: () => retire?.call(output) };
+      return Object.create(prototype, fields) as FrameOutput;
+    } });
     return base;
   }
 
@@ -876,22 +997,45 @@ export class Player {
   }
 
   private setRenderSelection(video: CatalogTrack | undefined, audio: CatalogTrack | undefined, pendingAudio = false): void {
-    const sink = video ?? audio;
+    if (this.presentationRetired) return;
+    const transition = ++this.clockTransition, sink = video ?? audio;
     if (sink === undefined) {
       this._activeMediaType = null;
       if (!pendingAudio) this.webAudioRequired = false;
+      this.syncClock();
       return;
     }
     const mse = usesMsePath(sink.packaging, this.locmafDecoding);
-    this._activeMediaType = mse ? 'video' : 'canvas';
+    const next = mse ? 'video' : 'canvas';
+    if (this._activeMediaType !== next) {
+      const previous = this._activeMediaType;
+      let element: number | null = null;
+      if (previous !== null && (previous === 'video' || next === 'video')) {
+        try {
+          const value = this.videoElement?.currentTime;
+          if (value !== undefined && Number.isFinite(value * 1000) && value >= 0) element = value * 1000;
+        } catch { /* Hold without native evidence. */ }
+        if (this.presentationRetired || transition !== this.clockTransition) return;
+      }
+      if (previous === 'video' && this._state === 'playing' && element !== null) {
+        const position = element + (this.elementOffset ?? this._currentTime - element);
+        if (Number.isFinite(position) && position >= 0) this._currentTime = position;
+      } else this.sampleClock();
+      this.clockAt = null; this.clockStalled = false;
+      this.elementOffset = previous === null ? 0 : element === null ? null : this._currentTime - element;
+    }
+    this.clockVideo = video !== undefined && !this.selectionConfig.disableVideo;
+    this._activeMediaType = next;
     if (audio !== undefined) this.webAudioRequired = !usesMsePath(audio.packaging, this.locmafDecoding);
     else if (!pendingAudio) this.webAudioRequired = false;
     this.applyVolumeState();
     if (this.ownsCanvas && this.canvas) this.canvas.hidden = mse;
     if (this.ownsVideo && this.videoElement) this.videoElement.hidden = !mse;
+    this.syncClock();
   }
 
   private applySelection(selection: MediaSelectionSnapshot, catalog: CatalogState | null, updateOutput: boolean): void {
+    if (this.presentationRetired) return;
     const previous = this.adoptedSelection?.audio;
     this.adoptedSelection = selection;
     this._autoQuality = selection.autoQuality;
@@ -918,6 +1062,7 @@ export class Player {
         this.setRenderSelection(menu.video, menu.audio, selection.audio === null && selection.audioChoices.length > 0);
       } else if (this.webAudioRequired !== previousAudioOutput) this.applyVolumeState();
     }
+    this.updateLiveness(menu.video, menu.audio, selection);
     if (updateOutput && selection.audio !== null && this._currentAudioTrack >= 0
         && (previous === undefined || previous === null
           || identityKey(previous.namespaceFields, previous.name) !== identityKey(selection.audio.namespaceFields, selection.audio.name))) {
@@ -932,6 +1077,60 @@ export class Player {
       const views = programs.programs.find(item => item.id === this.acceptedProgram)?.views;
       this.emitter.emit('viewchange', { view: views?.find(item => item.id === this.acceptedView) ?? null });
     }
+    if (this.adoptedSelection === selection) {
+      this.emitListChanges();
+      this.emitLiveness();
+    }
+  }
+
+  // Ordered public contents define equality; index is derived from the position.
+  private levelsKey(): string {
+    return JSON.stringify(this._levels.map(t => [t.id, t.namespace, t.trackName, t.label, t.codec, t.width, t.height, t.bitrate, t.framerate]));
+  }
+
+  private audioTracksKey(): string {
+    return JSON.stringify(this._audioTracks.map(t => [t.id, t.namespace, t.trackName, t.label, t.language, t.codec]));
+  }
+
+  private emitListChanges(): void {
+    if (this.presentationRetired || !this.catalogReady || this.readyLiveness !== undefined) return;
+    const levels = this.levelsKey();
+    if (levels !== this.reportedLevels) {
+      this.reportedLevels = levels;
+      this.emitter.emit('levelschange', { levels: this._levels });
+    }
+    // A listener can destroy the player or synchronously replace both lists.
+    if (this.presentationRetired) return;
+    const audioTracks = this.audioTracksKey();
+    if (audioTracks !== this.reportedAudioTracks) {
+      this.reportedAudioTracks = audioTracks;
+      this.emitter.emit('audiotrackschange', { audioTracks: this._audioTracks });
+    }
+  }
+
+  private updateLiveness(video: CatalogTrack | undefined, audio: CatalogTrack | undefined, selection?: MediaSelectionSnapshot): void {
+    if (this.presentationRetired) return;
+    const selected = { video, audio };
+    if (selection) {
+      const retained = new Map<string, CatalogTrack>();
+      for (const role of ['video', 'audio'] as const) {
+        const identity = selection[role];
+        const key = identity === null ? undefined : identityKey(identity.namespaceFields, identity.name);
+        selected[role] = key === undefined ? undefined : selected[role] ?? this.liveTracks.get(key);
+        if (key !== undefined && selected[role] !== undefined) retained.set(key, selected[role]);
+      }
+      this.liveTracks = retained;
+    }
+    if (selected.video === undefined && selected.audio === undefined) return;
+    this._isLive = selected.video?.isLive === true || selected.audio?.isLive === true;
+  }
+
+  private emitLiveness(): void {
+    const isLive = this._isLive;
+    if (this.presentationRetired || !this.catalogReady || this.readyLiveness !== undefined
+        || isLive === undefined || isLive === this.reportedLiveness) return;
+    this.reportedLiveness = isLive;
+    this.emitter.emit('livechange', { isLive });
   }
 
   private programChoices(): ReturnType<typeof programMenu> {
@@ -944,7 +1143,18 @@ export class Player {
   }
 
   private emitCatalogReady(): void {
-    this.emitter.emit('ready', { levels: this._levels, audioTracks: this._audioTracks, duration: this._duration });
+    if (this.presentationRetired || this._isLive === undefined) return;
+    this.reportedLevels = this.levelsKey();
+    this.reportedAudioTracks = this.audioTracksKey();
+    this.readyLiveness = this.reportedLiveness = this._isLive;
+    try {
+      this.emitter.emit('ready', { levels: this._levels, audioTracks: this._audioTracks, duration: this._duration, isLive: this._isLive });
+    } finally {
+      this.readyLiveness = undefined;
+      this.catalogReady = true;
+      this.emitListChanges();
+      this.emitLiveness();
+    }
     this.emitter.emit('levelsloaded', { levels: this._levels });
     if (this.options.autoplay ?? DEFAULTS.autoplay) this.play();
   }
@@ -1031,6 +1241,7 @@ export class Player {
         audio: composed.audio.state === 'selected' ? composed.audio.track.track : undefined,
       };
       this.setRenderSelection(selected.video, selected.audio);
+      this.updateLiveness(selected.video, selected.audio);
       if (selected.video !== undefined || selected.audio !== undefined) this.emitCatalogReady();
     });
 
@@ -1039,31 +1250,43 @@ export class Player {
       if (this.adoptedSelection?.video || this.adoptedSelection?.audio) {
         this.applySelection(this.adoptedSelection, e.catalog, false);
       }
+      this.syncClock();
     });
 
     this.engine.on('selection_changed', e => {
       if (this.presentationRetired) return;
       if (e.catalog !== null) this.latestCatalog = e.catalog;
       this.applySelection(e.selection, e.catalog ?? this.latestCatalog, true);
+      this.syncClock();
     });
 
     this.engine.on('first_frame', () => {
+      if (this.presentationRetired) return;
+      if (this.clockOutput) this.presentedOutputs.add(this.clockOutput);
+      this.syncClock();
       this.emitter.emit('playing', {});
     });
 
     this.engine.on('stall', (e) => {
       if (this.presentationRetired) return;
+      if (e.cause !== 'media-gap') this.setClockStalled(true);
       this.emitter.emit('stall', { durationMs: e.durationMs });
     });
 
-    this.engine.on('stall_recovered', () => {
+    this.engine.on('stall_recovered', (e) => {
       if (this.presentationRetired) return;
-      this.emitter.emit('unstall', {});
+      this.setClockStalled(false);
+      this.emitter.emit('unstall', { durationMs: e.durationMs });
     });
 
     this.engine.on('state_changed', (e) => {
       // Error filtering may hide the notification, not the terminal state.
-      if (e.to === 'error' && !this.presentationRetired) this.setState('error');
+      if (e.to === 'error' && !this.presentationRetired) {
+        this.renderer?.stop();
+        this.timeCtrl?.stop();
+        this.stopStatsTimer();
+        this.setState('error');
+      }
       if (e.to === 'ended') {
         this.timeCtrl?.stop();
         this.stopStatsTimer();
@@ -1082,6 +1305,24 @@ export class Player {
       }
     });
 
+    this.engine.on('quality_switch_failed', e => {
+      if (this.presentationRetired || (!this.catalogReady && this.readyLiveness === undefined)) return;
+      // These retire intent, not an unsuccessful attempt to keep that intent.
+      if (['Switch superseded by a newer selection', 'Automatic quality request withdrawn before emission',
+        'Playing catalog declaration replaced', 'Session replaced during the video switch',
+        'Playing frame rendition cancelled by pause'].includes(e.error.message)) return;
+      if (e.toNamespace === undefined) return; // Older producers cannot identify a failed target exactly.
+      const id = identityKey(e.toNamespace, e.toTrackName);
+      const calls = e.reason === 'manual' ? [...this.qualityCalls].filter(call => call.id === id) : [];
+      // Wait for the caller's outcome and synchronous rollback/ready listeners before publishing.
+      void Promise.all(calls.map(call => call.done)).then(accepted => {
+        if (accepted.includes(false) || this.presentationRetired || !this.catalogReady
+            || this.engine.state === 'error' || this.engine.state === 'ended') return;
+        const level = this._levels.find(level => level.id === id) ?? null;
+        this.emitter.emit('qualitychangefailed', { level, auto: e.reason !== 'manual', message: e.error.message });
+      }).catch(() => { /* Application observers cannot interrupt engine rollback. */ });
+    });
+
     this.engine.on('duration_changed', (e) => {
       this._duration = e.durationMs;
       this.emitter.emit('durationchange', { duration: e.durationMs });
@@ -1089,12 +1330,13 @@ export class Player {
 
     this.engine.on('seeking', (e) => {
       if (this.presentationRetired) return;
+      this.sampleClock(); this.clockAt = null;
       this.emitter.emit('seeking', { targetTime: e.targetTimeMs });
     });
 
     this.engine.on('seeked', (e) => {
       if (this.presentationRetired) return;
-      this._currentTime = e.actualTimeMs;
+      this.clockAt = null; this._currentTime = e.actualTimeMs;
       this.emitter.emit('seeked', { currentTime: e.actualTimeMs });
     });
 
@@ -1102,7 +1344,11 @@ export class Player {
       const severity = e.error.severity === 'fatal' ? 'fatal' as const : 'recoverable' as const;
       const changed = severity === 'fatal' && this._state !== 'error';
       // Commit the hold before application callbacks can read or throw.
-      if (severity === 'fatal') this._state = 'error';
+      if (severity === 'fatal') {
+        this.sampleClock(); this.clockAt = null; this.clockStalled = false;
+        this._state = 'error';
+        if (changed && (this.engine.state === 'error' || this.engine.state === 'ended')) { this.renderer?.stop(); this.timeCtrl?.stop(); this.stopStatsTimer(); }
+      }
       let failed = false, firstFailure: unknown;
       try {
         this.emitter.emit('error', { severity, code: e.error.code, message: e.error.message });
@@ -1115,11 +1361,40 @@ export class Player {
     });
   }
 
+  private sampleClock(): void {
+    if (this.clockAt === null) return;
+    const now = performance.now();
+    this._currentTime += Math.max(0, now - this.clockAt); this.clockAt = now;
+  }
+
+  private syncClock(): void {
+    if (this.presentationRetired) return;
+    const timeline = this.engine.hasApplicableMediaTimeline;
+    if (timeline !== this.clockTimeline) { this.sampleClock(); this.clockAt = null; this.clockTimeline = timeline; }
+    const eligible = this._state === 'playing' && this._activeMediaType !== 'video' && !timeline
+      && !this.clockStalled && (!this.clockVideo || this.selectionConfig.disableVideo
+        || this.clockOutput !== null && this.presentedOutputs.has(this.clockOutput));
+    if (!eligible) { this.sampleClock(); this.clockAt = null; }
+    else this.clockAt ??= performance.now();
+  }
+
+  private setClockOutput(output: VideoRendererLike | null): void {
+    if (this.presentationRetired || output === this.clockOutput) return;
+    this.sampleClock(); this.clockAt = null; this.clockStalled = false; this.clockOutput = output;
+    try { if (output?.videoPresentation) this.presentedOutputs.add(output); } catch { /* Optional draw evidence. */ }
+  }
+
+  private setClockStalled(stalled: boolean): void {
+    if (this._state !== 'playing' || !this.clockVideo || this._activeMediaType === 'video' || !this.clockOutput || !this.presentedOutputs.has(this.clockOutput)) return;
+    this.syncClock(); this.sampleClock(); this.clockStalled = stalled; this.syncClock();
+  }
+
   // ─── Private: State ──────────────────────────────────────────────
 
   private setState(state: PlayerState): void {
     if (this._state === state) return;
     const prev = this._state;
+    if (state === 'ended' || state === 'error') { this.sampleClock(); this.clockAt = null; this.clockStalled = false; }
     this._state = state;
     // Avoid emitting during destroy after listeners are cleared
     if (prev !== 'idle' || state !== 'idle') {

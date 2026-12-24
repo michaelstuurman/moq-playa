@@ -258,3 +258,58 @@ The capability advertises availability, not a command or a delivery guarantee.
 Minor-version negotiation still accepts all 1.x sources. Older receivers ignore
 the unknown fact kind and count its sequence position; newer receivers show no
 report until one arrives, including when an older source never offers one.
+
+Minor 3 adds publisher reports: session send totals, bounded reset/refusal maps
+and their overflow counts, FETCH totals, last-send epoch time and backlog gauges;
+transport `estimatedSendRate` (bits/s); `moq-publication` identity, send totals,
+live gauges and end fields; and application `media-source`, `video-encoder`,
+`audio-encoder` and `publish-queue` entries. Publication `sessionId` and
+`requestId` are required. Request IDs, aliases, subscriber priority and end codes
+use uint64 strings. Numeric counters and bounded maps keep their native shapes.
+Older receivers omit the new types/members and count them in `omitted`; the
+existing invalid/unknown-field rules and all 1.x compatibility remain unchanged.
+
+## Player events (minor 4)
+
+Protocol 1.4 adds the `player-events` source capability and four fact kinds,
+one per player event family. The observation time is when the player emitted
+the event.
+
+- `{kind: 'stall', phase, durationMs, cause}`: `phase` is `started` or
+  `recovered`. The player adapter emits `media-gap` or null for `cause`.
+  A `started` fact carries the time elapsed at detection. A `recovered`
+  fact carries the full outage. A `media-gap` stall
+  carries the wall-clock time playback waited at the hole before the player
+  jumped it, not the width of the hole in media time (that is
+  `gap_jump.holeSec`), and no `recovered` fact follows it. The onset is
+  therefore the observation time minus `durationMs` in every case. A stall
+  cancelled by pause, seek or destroy has no `recovered` fact.
+- `{kind: 'quality_switch', phase, fromTrackId, toTrackId, reason}` uses
+  `switching`, `switched` or `failed`. Each ID is null unless the exact
+  namespace and name match an already announced track. The adapter keeps
+  `manual`, `bandwidth` and `recovery`, maps other reasons to `other` and
+  omits error text.
+- `{kind: 'recovery_action', action, trigger, rung, method, byMs, mediaType,
+  attempt, startGroup, reason}` uses `skip_forward`, `reduce_quality`,
+  `pause_subscription`, `resubscribe`, `terminate`, `playhead_recovery`,
+  `jump_to_live`, `track_restart`, `track_resubscribe` or `other`.
+  The adapter keeps triggers `stalls`, `latency`, `too_far_behind`, methods
+  `nudge`, `seek`, `pulse` and media types `video`, `audio`. Unknown details
+  and absent fields are null. Every supplied reason becomes `[redacted]`.
+  An invalid `startGroup` becomes null and counts once in
+  `diagnostic_limit_events`. Valid groups are uint64 decimal strings.
+- `{kind: 'gap_jump', fromSec, toSec, holeSec, waitedMs}`: a playhead jump
+  across a missing source interval.
+
+Event facts omit track names and namespaces. Readers accept future labels
+of 1–32 ASCII letters, digits, dots, underscores or hyphens. Each projected
+fact fits in 512 UTF-8 bytes of compact JSON. The player adapter listens
+from first attach to last detach. All four kinds share a limit of 16 facts
+per source in any rolling 1000 ms. A new run resets the window. Each excess
+event increments `diagnostic_limit_events` and reaches neither output.
+
+The capability advertises availability, not a delivery guarantee; these facts
+use the sparse lane and the normal capture and recording budgets. Minor-version
+negotiation still accepts all 1.x sources. Older receivers decode the new kinds
+as `{kind: 'unknown'}` and count their sequence positions; newer receivers show
+no player events from an older source, which never offers the capability.

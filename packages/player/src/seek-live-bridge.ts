@@ -1,3 +1,4 @@
+import { failedConnections } from './connection-failure.js';
 import { MAX_VARINT, MAX_VI64, varint, type ControlMessage, type DataStreamHeader, type MoqtObject, type ObjectDatagram, type TrackPropertyValue } from '@openmoq/transport';
 import type { DataStreamTerminal, MoqtConnection, ObjectReceipt, ObjectReceiptObservation, TrackSubscription } from '@openmoq/webtransport';
 import { SeekFetchRequests, type SeekFetchResponse } from './seek-fetch-requests.js';
@@ -31,6 +32,8 @@ function copyBoundary(boundary: Boundary): SeekLiveBoundary {
 interface Options {
   readonly track: { readonly namespace: readonly string[]; readonly name: string };
   readonly start: Location;
+  /** Restart at the current group of the fresh subscription. */
+  readonly newest?: boolean;
   readonly validateStart?: () => void;
   readonly maxObjects: number;
   readonly maxBytes: number;
@@ -78,6 +81,7 @@ export class SeekLiveBridge {
   private readonly interrupt = () => this.cancel();
   private readonly datagramInputs: WeakMap<MoqtObject, ObjectDatagram> | null;
   private readonly maxLocationId: bigint;
+  private startLocation: Location;
   private requestId: bigint | null = null;
   private alias: bigint | null = null;
   private boundary: Boundary | null = null;
@@ -88,10 +92,14 @@ export class SeekLiveBridge {
   private done = false;
   private drained = false;
   private prefixDrained = false;
-  private unsubscribeSent = false;
+  private unsubscribeSent: Promise<void> | null = null;
+
   private accepted = false;
   private stopLiveObservation: (() => void) | null = null;
   private liveReceipts: WeakMap<ObjectReceipt, { boundary: Boundary; captured: object }> | null = null;
+
+  /** Local cancellation must precede a replacement SUBSCRIBE (drafts 16/18 §5.1). */
+  get cancellation(): Promise<void> | null { return this.unsubscribeSent; }
 
   /** Stable accepted identity, available while the prefix still drains. */
   get acceptedLiveSubscription(): TrackSubscription | null {
@@ -100,6 +108,7 @@ export class SeekLiveBridge {
   }
 
   constructor(private readonly connection: MoqtConnection, private readonly options: Options) {
+    this.startLocation = options.start;
     const draft = connection.draftVersion;
     if (draft !== 14 && draft !== 16 && draft !== 18 && draft !== 22) {
       throw new RangeError('Seek live bridge requires draft 14, 16, 18 or 22');
@@ -110,13 +119,13 @@ export class SeekLiveBridge {
     }
     this.datagramInputs = options.capture ? new WeakMap() : null;
     this.requests = new SeekFetchRequests(connection, { isCurrent: () => this.current(),
-      onRegister: () => options.validateStart?.(), onError: error => this.fail(error) });
+      onRegister: () => { if (!options.newest) options.validateStart?.(); }, onError: error => this.fail(error) });
     this.queue = new SeekLiveQueue({
       maxObjects: options.maxObjects, maxBytes: options.maxBytes, isCurrent: () => this.current(),
       ...(options.capture ? { capture: (object: MoqtObject) => options.capture!(this.datagramInputs?.get(object) ?? object) } : {}),
       onDiscard: options.onDiscard,
       consumePrefix: async (object, input, current) => {
-        if (compare(location(object), options.start) < 0) { await this.discard(input); return; }
+        if (compare(location(object), this.startLocation) < 0) { await this.discard(input); return; }
         await options.consumePrefix(object, input, current);
       },
       consumeLive: async (object, input, current) => {
@@ -217,15 +226,18 @@ export class SeekLiveBridge {
   }
   private async subscribe(): Promise<void> {
     const encoder = new TextEncoder();
+    // No delivery timeouts: the queue fails the catch-up on a reset prefix
+    // stream, so a relay dropping late data here would fail the seek.
     const sub = await this.connection.subscribeTrack(this.options.track.namespace.map(field => encoder.encode(field)),
       encoder.encode(this.options.track.name), {
         filter: { type: 'LargestObject' }, groupOrder: varint(1n),
-        ...(this.connection.draftVersion === 22 ? { fill: { filter: {
-          type: 'AbsoluteStart' as const, startGroup: this.options.start.groupId, startObject: this.options.start.objectId,
-        }, groupOrder: 'ascending' as const } } : {}),
+        ...(this.connection.draftVersion === 22 ? { fill: { filter: this.options.newest
+          ? { type: 'RelativeStart' as const, groups: 1n }
+          : { type: 'AbsoluteStart' as const, startGroup: this.startLocation.groupId, startObject: this.startLocation.objectId },
+        groupOrder: 'ascending' as const } } : {}),
         onRequestId: id => {
           this.registering = true;
-          try { this.requestId = id; if (!this.current()) throw aborted(); this.options.validateStart?.(); }
+          try { this.requestId = id; if (!this.current()) throw aborted(); if (!this.options.newest) this.options.validateStart?.(); }
           finally { this.registering = false; }
         },
         onObject: object => {
@@ -247,7 +259,8 @@ export class SeekLiveBridge {
     if (!this.current()) { this.unsubscribe(); return; }
     const initial = sub.initialLargestLocation;
     if (!this.current()) { this.unsubscribe(); return; }
-    if (!initial || compare(initial, this.options.start) < 0) { this.defer(); return; }
+    if (initial && this.options.newest) this.startLocation = { groupId: initial.groupId, objectId: 0n };
+    if (!initial || compare(initial, this.startLocation) < 0) { this.defer(); return; }
     const head = Object.freeze({ ...initial });
     const admitted = await this.waitForHead(this.options.admitHead(head, this.interruption.signal));
     if (!this.current()) return;
@@ -256,7 +269,7 @@ export class SeekLiveBridge {
     this.boundary = { kind, head, endOfTrack: false, subscription: sub, liveTrackProperties,
       prefixTrackProperties: kind === 'fill' ? copyProperties(liveTrackProperties) : undefined };
     if (kind === 'fill') this.accept(this.boundary);
-    else this.requests.join(sub.requestId, this.options.start.groupId, {
+    else this.requests.join(sub.requestId, this.startLocation.groupId, {
       onObject: object => this.prefix.push(object),
       onClosed: terminal => { if (this.current()) this.prefix.close(terminal); },
     }, response => this.acceptJoin(response));
@@ -334,8 +347,9 @@ export class SeekLiveBridge {
   }
   private unsubscribe(): void {
     if (this.unsubscribeSent || this.requestId === null) return;
-    this.unsubscribeSent = true;
-    try { void this.connection.unsubscribe(this.requestId).catch(() => {}); } catch { /* already closed */ }
+    if (failedConnections.has(this.connection)) return;
+    this.unsubscribeSent = Promise.resolve();
+    try { this.unsubscribeSent = this.connection.unsubscribe(this.requestId).catch(() => {}); } catch { /* already closed */ }
   }
   private ownerCurrent(): boolean {
     try { return this.options.isCurrent(); } catch { return false; }

@@ -1,6 +1,6 @@
 import { publicationOwners } from './test-support/publication-owner.js';
 /**
- * LOCMAF packaging mode of the node publisher (draft-einarsson-moq-locmaf-01
+ * LOCMAF packaging mode of the node publisher (draft-einarsson-moq-locmaf-02
  * sections 3, 5, 6, 15.9): one LOCMAF Object per CMAF chunk, a full header on
  * the first Object of every group, deltas otherwise, and a catalog that
  * signals packaging "locmaf" with CMSF initDataList/initRef carriage.
@@ -9,9 +9,8 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { isTrackPackagingSupported, parseCatalogAuto, SUPPORTED_LOCMAF_VERSIONS } from '@openmoq/msf';
+import { isTrackPackagingSupported, locmafVersionOf, parseCatalogAuto, SUPPORTED_LOCMAF_VERSIONS } from '@openmoq/msf';
 import {
-  LOCMAF_VERSION,
   LocmafTrackDecoder,
   buildCanonicalChunk,
   deserializeLocmafObject,
@@ -21,7 +20,7 @@ import {
 import type { MoqtConnection } from '@openmoq/webtransport';
 import { NON_SYNC_FLAGS, SYNC_FLAGS, audioInit, buildChunk, videoInit } from '../../../packages/locmaf/test-support/cmaf.js';
 import { loadFixtureFromDisk, type LoadedFixture, type LoadedTrack } from './fixture.js';
-import { buildFixtureCatalog, publishFixture } from './publisher.js';
+import { PUBLISHED_LOCMAF_VERSION, buildFixtureCatalog, publishFixture } from './publisher.js';
 import { TrackObjectSource } from './track-packager.js';
 import { loadSyntheticFixture } from './synthetic-fixture.js';
 
@@ -29,14 +28,15 @@ const VIDEO_DUR = 3000;
 const AUDIO_DUR = 1024;
 
 /**
- * Already-canonical video chunks (section 15: mfhd sequence 0, uniform duration
+ * Already-canonical video chunks (section 15: trun version 1, uniform duration
  * in tfhd, per-sample sizes, first-sample flags plus a tfhd default): 3 samples
  * each, sync first, continuous BMDT.
  */
 function videoChunks(count: number): Uint8Array[] {
   return Array.from({ length: count }, (_, c) => buildChunk({
     bmdt: c * 3 * VIDEO_DUR,
-    sequenceNumber: 0,
+    sequenceNumber: c + 1,
+    trunVersion: 1,
     tfhd: { duration: VIDEO_DUR, flags: NON_SYNC_FLAGS },
     trun: { size: true, firstSampleFlags: SYNC_FLAGS },
     samples: [0, 1, 2].map((s) => ({ duration: VIDEO_DUR, size: 20 + c + s, flags: s === 0 ? SYNC_FLAGS : NON_SYNC_FLAGS })),
@@ -80,7 +80,7 @@ function canonicalOf(source: Uint8Array, init: Uint8Array): Uint8Array {
   const context = parseLocmafTrackContext(init);
   const parsed = parseCmafChunk(source, context);
   if (!parsed.fits) throw new Error(parsed.reason);
-  return buildCanonicalChunk(parsed.genBoxes, parsed.effective, parsed.mdat, context);
+  return buildCanonicalChunk(parsed.genBoxes, parsed.effective, parsed.mdat, context, undefined, PUBLISHED_LOCMAF_VERSION);
 }
 
 function isFullHeader(payload: Uint8Array): boolean {
@@ -104,7 +104,7 @@ describe('TrackObjectSource', () => {
     const t = videoTrack();
     const cmaf = new TrackObjectSource(t, 'cmaf');
     const locmaf = new TrackObjectSource(t, 'locmaf');
-    const decoder = new LocmafTrackDecoder(t.initData);
+    const decoder = new LocmafTrackDecoder(t.initData, { version: PUBLISHED_LOCMAF_VERSION });
     for (let g = 0; g < 3; g++) {
       const expected = cmaf.objectsForGroup(g);
       const objects = locmaf.objectsForGroup(g);
@@ -121,7 +121,7 @@ describe('TrackObjectSource', () => {
     const t = audioTrack();
     const cmaf = new TrackObjectSource(t, 'cmaf');
     const locmaf = new TrackObjectSource(t, 'locmaf');
-    const decoder = new LocmafTrackDecoder(t.initData);
+    const decoder = new LocmafTrackDecoder(t.initData, { version: PUBLISHED_LOCMAF_VERSION });
     for (let g = 0; g < 2; g++) {
       const sent = cmaf.objectsForGroup(g);
       locmaf.objectsForGroup(g).forEach((payload, i) => {
@@ -142,7 +142,7 @@ describe('TrackObjectSource', () => {
   it('keeps BMDT monotonic across the loop seam, where the new group opens on a full header', () => {
     const t = videoTrack();
     const src = new TrackObjectSource(t, 'locmaf');
-    const decoder = new LocmafTrackDecoder(t.initData);
+    const decoder = new LocmafTrackDecoder(t.initData, { version: PUBLISHED_LOCMAF_VERSION });
     let expectedNext = 0n;
     for (let g = 0; g < 3; g++) {
       const objects = src.objectsForGroup(g);
@@ -174,7 +174,7 @@ describe('TrackObjectSource', () => {
     for (const t of loadFixtureFromDisk(testsrc).tracks) {
       const cmaf = new TrackObjectSource(t, 'cmaf');
       const locmaf = new TrackObjectSource(t, 'locmaf');
-      const decoder = new LocmafTrackDecoder(t.initData);
+      const decoder = new LocmafTrackDecoder(t.initData, { version: PUBLISHED_LOCMAF_VERSION });
       let lastBmdt = -1n;
       for (let g = 0; g < 2; g++) {
         const sent = cmaf.cmafChunksForGroup(g);
@@ -199,7 +199,7 @@ describe('TrackObjectSource', () => {
 
 describe('buildFixtureCatalog packaging', () => {
   for (const format of ['cmsf-01'] as const) {
-    it(`${format}: signals packaging locmaf and locmafVersion, init carried as in cmaf mode`, () => {
+    it(`${format}: signals LOCMAF 0.4 with packaging metadata, init carried as in cmaf mode`, () => {
       const f = fixture();
       const cmafRaw = JSON.parse(new TextDecoder().decode(buildFixtureCatalog(f, format)));
       const bytes = buildFixtureCatalog(f, format, 'locmaf');
@@ -209,8 +209,9 @@ describe('buildFixtureCatalog packaging', () => {
       expect(raw.initDataList).toEqual(cmafRaw.initDataList);
       raw.tracks.forEach((t: Record<string, unknown>, i: number) => {
         expect(t['packaging']).toBe('locmaf');
-        expect(t['locmafVersion']).toBe(LOCMAF_VERSION);
-        const { packaging: _p, locmafVersion: _v, ...rest } = t;
+        expect(t['packagingMetadata']).toBe('version=0.4');
+        expect(t).not.toHaveProperty('locmafVersion');
+        const { packaging: _p, packagingMetadata: _v, ...rest } = t;
         const { packaging: _cp, ...cmafRest } = cmafRaw.tracks[i];
         expect(rest).toEqual(cmafRest);
       });
@@ -219,10 +220,10 @@ describe('buildFixtureCatalog packaging', () => {
       expect(parsed.tracks).toHaveLength(2);
       for (const t of parsed.tracks) {
         expect(t.packaging).toBe('locmaf');
-        expect(t.locmafVersion).toBe(LOCMAF_VERSION);
+        expect(locmafVersionOf(t)).toBe(PUBLISHED_LOCMAF_VERSION);
         expect(isTrackPackagingSupported(t)).toBe(true);
       }
-      expect(SUPPORTED_LOCMAF_VERSIONS).toContain(LOCMAF_VERSION);
+      expect(SUPPORTED_LOCMAF_VERSIONS).toContain(PUBLISHED_LOCMAF_VERSION);
     });
   }
 
@@ -306,7 +307,7 @@ describe('publishFixture packaging', () => {
       expect(catalog.tracks.map((t) => t.packaging)).toEqual(['locmaf', 'locmaf']);
 
       const decoders = new Map<bigint, LocmafTrackDecoder>();
-      f.tracks.forEach((t, i) => decoders.set(11n + BigInt(i), new LocmafTrackDecoder(t.initData)));
+      f.tracks.forEach((t, i) => decoders.set(11n + BigInt(i), new LocmafTrackDecoder(t.initData, { version: PUBLISHED_LOCMAF_VERSION })));
       const cmafMedia = media(cmaf.sent);
       media(locmaf.sent).forEach((s, i) => {
         const init = f.tracks[Number(s.alias - 11n)]!.initData;

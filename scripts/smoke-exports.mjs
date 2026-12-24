@@ -162,6 +162,7 @@ testImport('DevTools registry and carrier', `
   registry.dispose();
 `);
 testImport('@openmoq/devtools/player', `import { installPlayerDiagnostics } from '@openmoq/devtools/player'; if (typeof installPlayerDiagnostics !== 'function') throw new Error('Missing optional player adapter');`);
+testImport('@openmoq/devtools/connection', `import { installConnectionDiagnostics } from '@openmoq/devtools/connection'; if (typeof installConnectionDiagnostics !== 'function') throw new Error('Missing optional connection adapter');`);
 
 testImport('@openmoq/player/diagnostics', `import { createMediaDiagnostics } from '@openmoq/player/diagnostics'; void createMediaDiagnostics`);
 testImport('@openmoq/transport/trace-recorder', `import '@openmoq/transport/trace-recorder'`);
@@ -177,6 +178,7 @@ console.log('\nNamed exports from roots (must succeed):');
 
 testImport('DevTools protocol fixtures and cursor', `import { decodeMessage, encodeMessage, cursorFromSnapshot, advanceCursor } from '@openmoq/devtools-protocol'; import { snapshotFixture, batchFixture } from '@openmoq/devtools-protocol/fixtures'; const s = decodeMessage(encodeMessage(snapshotFixture)); const b = decodeMessage(encodeMessage(batchFixture)); if (!s.ok || s.message.kind !== 'snapshot' || !b.ok || b.message.kind !== 'batch') throw 1; const result = advanceCursor(cursorFromSnapshot(s.message), b.message); if (result.kind !== 'accept' || result.lost || result.cursor.watermark !== '6') throw 1;`);
 
+testImport('createConnectionStatsSource', `import { createConnectionStatsSource } from '@openmoq/webtransport/stats'; if (typeof createConnectionStatsSource !== 'function') throw 1;`);
 testImport('MoqtConnection',     `import { MoqtConnection } from '@openmoq/webtransport'; if (!MoqtConnection) throw 1;`);
 testImport('MoqtConnectionError', `import { MoqtConnectionError } from '@openmoq/webtransport'; if (!MoqtConnectionError) throw 1;`);
 testImport('connectQuic',         `import { connectQuic, parseMoqtUri } from '@openmoq/quic'; if (typeof connectQuic !== 'function') throw 1; if (parseMoqtUri('moqt://example.com/moq').setup.path !== '/moq') throw 1;`);
@@ -190,13 +192,15 @@ for (const pkg of ['webtransport', 'player', 'playa']) {
   ].join(' '));
 }
 testImport('checkSupport',       `import { checkSupport } from '@openmoq/player'; if (!checkSupport) throw 1;`);
-testImport('PlayerErrorCode',    `import { PlayerErrorCode } from '@openmoq/player'; if (!PlayerErrorCode) throw 1;`);
+for (const pkg of ['player', 'playa']) {
+  testImport(`PlayerErrorCode from @openmoq/${pkg}`, `import { PlayerErrorCode } from '@openmoq/${pkg}'; if (PlayerErrorCode.CATALOG_LOAD_FAILED !== 0x1205 || PlayerErrorCode.LOAD_FAILED !== 0x1301) throw 1;`);
+}
 testImport('varint',             `import { varint } from '@openmoq/transport'; if (!varint) throw 1;`);
 testImport('Session',            `import { Session } from '@openmoq/transport'; if (!Session) throw 1;`);
 testImport('parseCatalog',       `import { parseCatalog } from '@openmoq/msf'; if (!parseCatalog) throw 1;`);
 testImport('PlaybackPipeline',   `import { PlaybackPipeline } from '@openmoq/playback'; if (!PlaybackPipeline) throw 1;`);
 testImport('parseLocHeaders',    `import { parseLocHeaders } from '@openmoq/loc'; if (!parseLocHeaders) throw 1;`);
-testImport('LocmafTrackDecoder', `import { LocmafTrackDecoder, deserializeLocmafObject, LOCMAF_VERSION } from '@openmoq/locmaf'; if (typeof LocmafTrackDecoder !== 'function' || typeof deserializeLocmafObject !== 'function') throw 1; if (LOCMAF_VERSION !== '0.3') throw 1;`);
+testImport('LocmafTrackDecoder', `import { LocmafTrackDecoder, deserializeLocmafObject, LOCMAF_VERSION, LOCMAF_VERSIONS } from '@openmoq/locmaf'; if (typeof LocmafTrackDecoder !== 'function' || typeof deserializeLocmafObject !== 'function') throw 1; if (LOCMAF_VERSION !== '0.4' || LOCMAF_VERSIONS.join() !== '0.3,0.4') throw 1;`);
 
 // ── Trace recorder exports (docs/playout-trace.md) ───────────────
 

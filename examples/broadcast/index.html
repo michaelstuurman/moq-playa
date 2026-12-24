@@ -238,6 +238,7 @@
         <button id="start-camera">Camera</button>
         <button id="start-screen">Screen</button>
       </div>
+      <p id="devtools-mode">For Playa DevTools add <code>?devtools=development</code> locally or <code>?devtools=production</code> when deployed.</p>
       <div class="authorization">
         <label><input id="auth-enabled" type="checkbox"> CAT4MOQ authorization</label>
         <label for="auth-profile">Token profile</label>
@@ -254,6 +255,8 @@
       <h3>Status</h3>
       <div id="status" style="font-size:0.9rem;">Ready</div>
     </div>
+
+    <div class="card"><h3>Statistics</h3><div id="publish-stats" style="font-size:0.9rem; white-space:pre-line;"></div></div>
 
     <div class="card" id="viewer-card" style="display:none">
       <h3>Viewer Link</h3>

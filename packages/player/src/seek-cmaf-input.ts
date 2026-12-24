@@ -33,6 +33,7 @@ export interface SeekCmafChunk {
 interface Options {
   readonly init: Uint8Array;
   readonly packaging: 'cmaf' | 'locmaf';
+  readonly locmaf?: import('@openmoq/locmaf').LocmafReconstructorOptions | undefined;
   readonly role: 'video' | 'audio';
   readonly location: { readonly groupId: bigint; readonly objectId: bigint };
   readonly mediaPts: number;
@@ -53,6 +54,7 @@ export class SeekCmafInput {
   private staged: SeekCmafChunk[] = [];
   private pending: (SeekCmafChunk & { readonly inputCount: number }) | null = null;
   private retired: 'invalid media' | 'decoder reset' | null = null;
+  private restarting = false;
   private independent = false;
   /** Copied media plus retained sample-interval accounting. */
   private stagedBytes = 0;
@@ -66,7 +68,7 @@ export class SeekCmafInput {
     if (![options.maxObjects, options.maxBytes].every(value => Number.isSafeInteger(value) && value > 0)) throw new RangeError('Invalid seek preparation budget');
     if (options.timestampRounding !== 'nearest' && options.timestampRounding !== 'floor') throw new Error('Unknown media timeline timestamp rounding');
     this.context = parseLocmafTrackContext(options.init);
-    this.decoder = options.packaging === 'locmaf' ? new LocmafTrackDecoder(options.init) : null;
+    this.decoder = options.packaging === 'locmaf' ? new LocmafTrackDecoder(options.init, options.locmaf) : null;
     this.captureIntervals = options.retainIntervals === true;
   }
 
@@ -191,6 +193,10 @@ export class SeekCmafInput {
         || groupId === this.options.location.groupId && firstObjectId > this.options.location.objectId)) {
       throw new Error('Seek FETCH did not contain its indexed Object');
     }
+    if (this.restarting && this.options.role === 'video' && !isSyncSampleFlags(first.effective.flags[0] ?? -1)) {
+      throw new Error('Live return does not begin independently');
+    }
+    this.restarting = false;
     this.independent ||= this.options.role === 'audio' || isSyncSampleFlags(first.effective.flags[0] ?? -1);
     const chunk: SeekCmafChunk = { bytes, groupId, objectId: firstObjectId,
       ...(observation ? { observation } : {}),
@@ -224,6 +230,15 @@ export class SeekCmafInput {
       this.retire(this.retired ?? 'invalid media');
       throw new Error('Seek FETCH ended without complete indexed media and independent preroll');
     }
+  }
+
+  /** Drop incomplete history while retaining its validated presentation mapping. */
+  restart(): void {
+    if (!this.ready) throw new Error('Cannot restart an unprepared media consumer');
+    const anchor = this.sourceTimeUs;
+    this.retire('decoder reset');
+    this.sourceTimeUs = anchor; this.independent = true; this.retired = null;
+    this.restarting = true;
   }
 
   /** Retire only preparation-owned inputs; returned chunks already belong to the caller. */
@@ -263,12 +278,19 @@ export class SeekCmafInput {
   }
 }
 
-/** Coverage is measured on emitted presentation time. Without a target, observe ends only. */
-export function seekChunkCoverage(bytes: Uint8Array, context: LocmafTrackContext, targetMs?: number, retainMinimum = false) {
+/**
+ * Coverage is measured on emitted presentation time. Without a target, observe ends only.
+ *
+ * MSF draft-02 §7.1.1 floors explicit-entry media timestamps to integral
+ * milliseconds. With `listedTarget`, a sample starting less than 1 ms after
+ * the target (excluding exactly 1 ms) covers it; `coveredFromSeconds` gives its actual start.
+ */
+export function seekChunkCoverage(bytes: Uint8Array, context: LocmafTrackContext, targetMs?: number, retainMinimum = false,
+    listedTarget = false) {
   const reads = readCmafObjectSamples(bytes, context);
   if (reads === null) throw new Error('Seek assembler emitted incomplete media');
   const targetUs = targetMs === undefined ? undefined : targetMs * 1000;
-  let endTimeSeconds = -Infinity, coversTarget = false, maxPresentationEndTicks: bigint | null = null;
+  let endTimeSeconds = -Infinity, coversExactly = false, lateStartUs = Infinity, maxPresentationEndTicks: bigint | null = null;
   let minPresentationTicks: bigint | null = null;
   for (const read of reads) {
     let decodeTime = read.effective.baseMediaDecodeTime;
@@ -282,10 +304,16 @@ export function seekChunkCoverage(bytes: Uint8Array, context: LocmafTrackContext
       endTimeSeconds = Math.max(endTimeSeconds, endUs / 1_000_000);
       const endTicks = presentation + duration;
       if (maxPresentationEndTicks === null || endTicks > maxPresentationEndTicks) maxPresentationEndTicks = endTicks;
-      coversTarget ||= targetUs !== undefined && startUs <= targetUs && targetUs < endUs;
+      if (targetUs !== undefined && targetUs < endUs) {
+        if (startUs <= targetUs) coversExactly = true;
+        else if (listedTarget && startUs < targetUs + 1000) lateStartUs = Math.min(lateStartUs, startUs);
+      }
       decodeTime += duration;
     }
   }
   if (!Number.isFinite(endTimeSeconds) || maxPresentationEndTicks === null) throw new Error('Seek assembler emitted no samples');
-  return { endTimeSeconds, coversTarget, maxPresentationEndTicks, ...(retainMinimum ? { minPresentationTicks: minPresentationTicks! } : {}) };
+  const coversLate = !coversExactly && lateStartUs !== Infinity;
+  return { endTimeSeconds, coversTarget: coversExactly || coversLate, maxPresentationEndTicks,
+    ...(coversLate ? { coveredFromSeconds: lateStartUs / 1_000_000 } : {}),
+    ...(retainMinimum ? { minPresentationTicks: minPresentationTicks! } : {}) };
 }

@@ -1,13 +1,12 @@
 import { createMediaDiagnostics, createStatsSource } from '@openmoq/player/diagnostics';
-import type { MediaStageObservation, PlayerDiagnosticFacade, PlayerDiagnosticSource, PlayerConnectionObservation, PlayerDiagnosticConnection } from '@openmoq/player';
+import type { MediaStageObservation, PlayerDiagnosticFacade, PlayerDiagnosticSource, PlayerConnectionObservation, PlayerDiagnosticConnection, PlayerEventMap } from '@openmoq/player';
 import type { QlogEvent } from '@openmoq/transport';
 import type { ObjectReceiptObservation, ObjectReceiptDiscard } from '@openmoq/webtransport';
-import { TraceRecorder } from '@openmoq/transport/trace-recorder';
-import { MAX_MESSAGE_BYTES, projectObservation } from '@openmoq/devtools-protocol';
+import { createRecorder, reportFact } from './observation.js';
 import type { Fact, SourceDescriptor } from '@openmoq/devtools-protocol';
 import { DiagnosticCapture } from './capture.js';
 import type { CaptureLimits } from './types.js';
-import type { DiagnosticRegistry, DiagnosticRecorder } from './registry.js';
+import type { DiagnosticRegistry } from './registry.js';
 
 export interface PlayerVideoObservation {
   readonly currentTime: number;
@@ -43,10 +42,19 @@ interface Context {
   state: string | null;
   retired: boolean;
 }
+/** Fields shared by the diagnostic projection of recovery action variants. */
+interface RecoveryActionFields {
+  readonly type: string; readonly trigger?: string; readonly rung?: number; readonly method?: string; readonly byMs?: number;
+  readonly mediaType?: string; readonly attempt?: number; readonly startGroup?: bigint; readonly reason?: string;
+}
 const instances = new WeakMap<PlayerDiagnosticSource, { id: string; installed: WeakMap<DiagnosticRegistry, PlayerDiagnosticsInstallation> }>();
 const hex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const utf8 = new TextEncoder();
 const noop = () => {};
+const nonnegativeOrNull = (value: number | undefined) => value !== undefined && Number.isFinite(value) && value >= 0 ? value : null;
+const countOrNull = (value: number | undefined) => value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : null;
+const recoveryActions = new Set(['skip_forward', 'reduce_quality', 'pause_subscription', 'resubscribe', 'terminate',
+  'playhead_recovery', 'jump_to_live', 'track_restart', 'track_resubscribe']);
 const MAX_CONTEXTS = 8, MAX_TRACKS = 512;
 
 /** Explicit app-side opt-in. This entry is deliberately absent from the package root. */
@@ -67,6 +75,8 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   const writers = new Set<(fact: Fact) => void>();
   const stateCache = new Map<string, { text: string; bytes: number }>();
   let stateCacheBytes = 0;
+  // Latest sample of each metric below, for a recording's opening full set; the names are a fixed set.
+  const latestMetrics = new Map<string, Fact>();
   let capture: DiagnosticCapture, unregister = noop, connectionOff = noop, mediaOff = noop;
   let deliveries = new WeakMap<object, string>(), units = new WeakMap<object, string>();
   let unitSequence = 0n, unmappedStages = 0;
@@ -82,6 +92,8 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   let frameHandle: number | undefined;
   let lastPresentation: { receivedAt: number; mediaTime: number; frames: number } | null = null;
   const removers: Array<() => void> = [];
+  const eventRemovers: Array<() => void> = [];
+  const eventTimes: number[] = [];
 
   const emit = (fact: Fact, lane: 'dense' | 'sparse' = 'sparse') => {
     if (!active || disposed) return;
@@ -107,8 +119,10 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   const metric = (name: string, value: number | null, unit: 'ms' | 'seconds' | 'bytes' | 'bps' | 'count', definition: string, windowMs: number | null = null,
     unavailable: 'unsupported' | 'not-observed' = 'unsupported') => {
     const available = value !== null && Number.isFinite(value);
-    emit({ kind: 'metric', name, sessionId: null, trackId: null, value: available ? value : null,
-      unavailable: available ? null : unavailable, unit, definition, windowMs, uncertaintyMs: null });
+    const fact: Fact = { kind: 'metric', name, sessionId: null, trackId: null, value: available ? value : null,
+      unavailable: available ? null : unavailable, unit, definition, windowMs, uncertaintyMs: null };
+    latestMetrics.set(name, fact);
+    emit(fact);
   };
   const stop = () => {
     active = false; epoch++;
@@ -119,10 +133,11 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       frameHandle = undefined;
     }
     lastPresentation = null;
+    for (const remove of eventRemovers.splice(0)) remove();
     mediaOff(); mediaOff = noop;
     connectionOff(); connectionOff = noop;
     for (const context of contexts.values()) context.remove();
-    contexts.clear(); announcedTracks.clear(); stateCache.clear(); stateCacheBytes = 0;
+    contexts.clear(); announcedTracks.clear(); stateCache.clear(); stateCacheBytes = 0; latestMetrics.clear();
   };
   const guarded = (run: () => void) => {
     try { run(); } catch { stop(); capture.dispose(); }
@@ -144,6 +159,53 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
         ? display.mediaType : display?.mediaType === 'eventtimeline' ? 'event' : 'unknown',
       codec: display?.codec ?? null, packaging: display?.packaging ?? null });
     return id;
+  };
+  const trackRef = (name: string, namespace: readonly string[] | undefined) => {
+    if (!namespace) return null;
+    const id = trackIds.get(JSON.stringify([namespace.map(field => hex(utf8.encode(field))), hex(utf8.encode(name))]));
+    return id && announcedTracks.has(id) ? id : null;
+  };
+  // All event families share the run's rolling budget across attachment changes.
+  const emitPlayerEvent = (fact: Fact) => {
+    const now = clock.now();
+    while (eventTimes.length && now - eventTimes[0]! >= 1000) eventTimes.shift();
+    if (eventTimes.length >= 16) { observationDrops++; return; }
+    eventTimes.push(now);
+    emit(fact);
+  };
+  const stall = (phase: 'started' | 'recovered', durationMs: number, cause: string | null = null) => {
+    if (!active || disposed) return;
+    const duration = nonnegativeOrNull(durationMs);
+    if (duration !== null) emitPlayerEvent({ kind: 'stall', phase, durationMs: duration, cause: cause === 'media-gap' ? cause : null });
+    else observationDrops++;
+  };
+  const qualitySwitch = (phase: 'switching' | 'switched' | 'failed', event: PlayerEventMap['quality_switching' | 'quality_switched' | 'quality_switch_failed']) => {
+    if (!active || disposed) return;
+    const { reason } = event;
+    emitPlayerEvent({ kind: 'quality_switch', phase, fromTrackId: trackRef(event.fromTrackName, event.fromNamespace),
+      toTrackId: trackRef(event.toTrackName, event.toNamespace),
+      reason: reason === 'manual' || reason === 'bandwidth' || reason === 'recovery' ? reason : 'other' });
+  };
+  const recovery = (event: PlayerEventMap['recovery_action']) => {
+    if (!active || disposed) return;
+    const { type, trigger, method, mediaType, startGroup, reason, rung, byMs, attempt }: RecoveryActionFields = event.action;
+    let group: string | null = null;
+    if (startGroup !== undefined) {
+      if (typeof startGroup === 'bigint' && startGroup >= 0n && startGroup <= 0xffffffffffffffffn) group = String(startGroup);
+      else observationDrops++;
+    }
+    emitPlayerEvent({ kind: 'recovery_action', action: recoveryActions.has(type) ? type : 'other',
+      trigger: trigger === 'stalls' || trigger === 'latency' || trigger === 'too_far_behind' ? trigger : null,
+      method: method === 'nudge' || method === 'seek' || method === 'pulse' ? method : null,
+      mediaType: mediaType === 'video' || mediaType === 'audio' ? mediaType : null,
+      rung: countOrNull(rung), byMs: nonnegativeOrNull(byMs), attempt: countOrNull(attempt),
+      startGroup: group, reason: reason === undefined ? null : '[redacted]' });
+  };
+  const gapJump = (event: PlayerEventMap['gap_jump']) => {
+    if (!active || disposed) return;
+    const fromSec = nonnegativeOrNull(event.from), toSec = nonnegativeOrNull(event.to), holeSec = nonnegativeOrNull(event.holeSec), waitedMs = nonnegativeOrNull(event.waitedMs);
+    if (fromSec !== null && toSec !== null && holeSec !== null && waitedMs !== null) emitPlayerEvent({ kind: 'gap_jump', fromSec, toSec, holeSec, waitedMs });
+    else observationDrops++;
   };
   const syncSession = (context: Context) => {
     context.binding = context.connection.transportInfo ?? context.binding;
@@ -307,11 +369,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
     statsSource ??= createStatsSource(player);
     pendingReport = statsSource.getStats().then(report => {
       if (!active || disposed || currentEpoch !== epoch || (ending && !final)) return;
-      // Error text is untrusted even in development; sanitize before capture and recording.
-      const entries = JSON.parse(JSON.stringify([...report.values()], (key, value: unknown) =>
-        (key === 'reason' || key === 'errorReason') && typeof value === 'string' ? '[redacted]'
-          : typeof value === 'bigint' ? value.toString() : value)) as Extract<Fact, { kind: 'stats_report' }>['entries'];
-      emit(projectObservation({ clockId: clock.id, timeMs: 0, fact: { kind: 'stats_report', entries } }).fact);
+      emit(reportFact(report.values(), clock.id));
     }).catch(() => { observationDrops++; }).finally(() => {
       pendingReport = undefined;
       if (active && !disposed && !ending && currentEpoch !== epoch) readReport();
@@ -360,6 +418,21 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       if (!active || epoch !== currentEpoch) { remove(); return; }
       mediaOff = remove;
     }
+    const currentEpoch = epoch;
+    const listen = <K extends keyof PlayerEventMap>(type: K, handle: (event: PlayerEventMap[K]) => void) => {
+      if (!active || epoch !== currentEpoch) return;
+      const remove = player.on(type, event => { if (active && epoch === currentEpoch) guarded(() => handle(event)); });
+      if (!active || epoch !== currentEpoch) { remove(); return; }
+      eventRemovers.push(remove);
+    };
+    listen('stall', event => stall('started', event.durationMs, event.cause ?? null));
+    listen('stall_recovered', event => stall('recovered', event.durationMs));
+    listen('quality_switching', event => qualitySwitch('switching', event));
+    listen('quality_switched', event => qualitySwitch('switched', event));
+    listen('quality_switch_failed', event => qualitySwitch('failed', event));
+    listen('recovery_action', event => recovery(event));
+    listen('gap_jump', event => gapJump(event));
+    if (!active || epoch !== currentEpoch) return;
     armPresentation();
     sample();
     if (active && !ending) {
@@ -368,39 +441,15 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       reportTimer = setInterval(() => guarded(() => { readReport(); }), 1000);
     }
   };
-  const recorder = (maxBytes: number): DiagnosticRecorder => {
-    const runId = capture.descriptor.runId;
-    const trace = new TraceRecorder({ runId, clock: { clock_id: clock.id, clock_type: 'monotonic', now: () => clock.now() }, eventSchemas: [], title: 'Playa DevTools recording',
-      limits: { maxLogMessageChars: MAX_MESSAGE_BYTES, denseMaxBytes: Math.floor(maxBytes / 2), sparseMaxBytes: Math.floor(maxBytes / 4), metadataMaxBytes: Math.floor(maxBytes / 8) } });
-    const base = { error: noop, warn: noop, info: noop, debug: noop };
-    const sparse = trace.logger(base), dense = trace.logger(base, { lane: 'dense' });
-    const dropped = { dense: 0n, sparse: 0n };
-    const write = (fact: Fact) => {
-      const lane = fact.kind === 'object' || fact.kind === 'stage' || fact.kind === 'control' ? 'dense' : 'sparse';
-      const message = `[devtools_observation:v1] ${JSON.stringify(fact)}`;
-      // Structured observations must never pass through log text truncation.
-      if (utf8.encode(message).byteLength > MAX_MESSAGE_BYTES) {
-        dropped[lane]++;
-        trace.declare('diagnostic_loss', { dense: String(dropped.dense), sparse: String(dropped.sparse) });
-        return;
-      }
-      (lane === 'dense' ? dense : sparse).info(message);
-    };
-    return {
-      start() { trace.start(); trace.declare('trace_capabilities', { source: 'Playa diagnostics', encoding: 'devtools_observation:v1 loglevel text; no media payload or credentials' }); trace.declare('diagnostic_baseline', { facts: [...stateCache.values()].map(entry => JSON.parse(entry.text)) }); writers.add(write); },
-      stop() { writers.delete(write); trace.stop(); },
-      dump: () => trace.dump(),
-      dispose() { writers.delete(write); trace.stop(); trace.clear(); },
-    };
-  };
   const makeCapture = () => {
+    eventTimes.length = 0;
     deliveries = new WeakMap(); units = new WeakMap(); unitSequence = 0n; unmappedStages = 0;
     sessionIds = new WeakMap(); trackIds.clear(); announcedTracks.clear(); trackIdentityBytes = 0;
     capture = new DiagnosticCapture({ source: { sourceId: instance!.id, runId: crypto.randomUUID(), kind: 'attached',
       exposure: options.exposure, label: 'Playa', synthetic: false, modules: options.modules ?? [],
-      capabilities: ['stats-report', 'session', 'requests', 'objects', 'group-bounds', 'object-policy-discards', ...(player.observeMediaStages ? player.mediaStageCapabilities ?? ['cmaf-append-stages'] : []), 'metrics', ...(options.recording === false ? [] : ['recording'])] },
+      capabilities: ['stats-report', 'session', 'requests', 'objects', 'group-bounds', 'object-policy-discards', 'player-events', ...(player.observeMediaStages ? player.mediaStageCapabilities ?? ['cmaf-append-stages'] : []), 'metrics', ...(options.recording === false ? [] : ['recording'])] },
       clock, ...(options.limits ? { limits: options.limits } : {}), onActiveChange(enabled) { if (enabled) guarded(start); else stop(); } });
-    unregister = options.registry.register(capture, options.recording === false ? undefined : { createRecorder: ({maxBytes}) => recorder(maxBytes) });
+    unregister = options.registry.register(capture, options.recording === false ? undefined : { createRecorder: ({maxBytes}) => createRecorder(capture.descriptor.runId, clock, maxBytes, writers, () => [...stateCache.values()].map(entry => JSON.parse(entry.text)), () => [...latestMetrics.values()]) });
   };
   makeCapture();
   const installation: PlayerDiagnosticsInstallation = {

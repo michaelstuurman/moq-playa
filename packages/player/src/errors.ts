@@ -62,6 +62,8 @@ export const PlayerErrorCode = {
   REQUEST_UPDATE_FAILED: 0x1004,
   /** Media delivery starved and the restart ladder was exhausted. */
   MEDIA_STARVED: 0x1005,
+  /** One request failed; the session continues. */
+  REQUEST_FAILED: 0x1006,
 
   // ── Decoder (0x1100) ──────────────────────────────────────
   /** Video decoder error (WebCodecs). */
@@ -110,6 +112,8 @@ export const PlayerErrorCode = {
   CMAF_INIT_TIMEOUT: 0x1203,
   /** Catalog delivery is still pending after the diagnostic deadline; nonfatal. */
   CATALOG_WAIT_TIMEOUT: 0x1204,
+  /** Catalog subscription send failed, ended before arrival, or retrieval overflowed. Fatal. */
+  CATALOG_LOAD_FAILED: 0x1205,
 
   // ── Playback (0x1300) ────────────────────────────────────
   /** Seek failed — timeline lookup or REQUEST_UPDATE error. @see MSF §7 */

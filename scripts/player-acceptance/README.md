@@ -46,7 +46,7 @@ The following scenarios are mandatory:
 | LOC-01 wall-clock, LOC-04 wall-clock and LOC-04 media time | Moving canvas output, decoded H.264 dimensions, 440 Hz Opus PCM, correct timestamp domain and progress across a loop |
 | LOC-04 media time with a frozen picture | Only `picture-frozen` fails |
 | LOC-04 media time with muted output | Only `audio-missing` fails |
-| LOCMAF-01 MSE and frame mode, each with moving video and AAC | Healthy video/audio across a loop, with full and delta header evidence |
+| LOCMAF-02 MSE and frame mode, each with moving video and AAC | Healthy video/audio across a loop, with full and delta header evidence |
 | Each LOCMAF mode with a frozen picture or muted output | Only `picture-frozen` or `audio-missing` fails, respectively |
 | Default view and portrait alternatives in CMAF and LOC | Selected view identity, dimensions and healthy output |
 | CMAF and LOC view selection through the demo controls | Correct output after selection and clean stop/retry |
@@ -174,8 +174,8 @@ Canvas observations report `bufferedRanges: null`, not invented MSE residency;
 the currentTime observation is Playa's existing playback-duration value, not a
 qualified content-position clock.
 
-LOCMAF uses the same H.264/AAC source as CMAF. Its `0.3` version is signaled
-with CMSF init references. Each group starts with a full header, followed by
+LOCMAF uses the same H.264/AAC source as CMAF. Its catalog declares
+`packagingMetadata: "version=0.4"` and uses CMSF init references. Each group starts with a full header, followed by
 actual deltas on the same stream. Fixture provenance records object, canonical
 chunk and coded-sample hashes across two groups, and checks exact sample bytes,
 decode/presentation times, durations and flags. This local encoder/decoder
@@ -242,8 +242,8 @@ ranges are retained only as diagnostics because they can conceal missing audio.
 This constrained fixture establishes output duration and native append ordering,
 not arbitrary-codec fidelity, exact packet identity from decoded PCM or A/V sync.
 
-`--zero-window-control` also tests the adapter with reordering disabled: its
-committed-group guard discards the old tail and must show the expected deficit.
+`--zero-window-control` checks immediate head append, then retires the audio timeline.
+The previously eligible tail must be discarded as stale and PCM must lose 1024 samples.
 `--native-diagnostic` records raw MSE receiving reordered packets without assuming
 that every browser must reproduce a particular loss. The media workflow runs the
 mandatory gate and zero-window control. FFmpeg and Chrome are required; browser

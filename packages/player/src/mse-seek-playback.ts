@@ -14,7 +14,7 @@ type AssemblyCallbacks = Parameters<NonNullable<MoqtPlayerConfig['createCmafAsse
 type Placement = NonNullable<Parameters<NonNullable<CmafAssemblerLike['setPresentationPlacement']>>[1]>;
 interface CommonRolePreparation {
   readonly track: SeekTrack;
-  readonly location: Options['location'];
+  readonly location: { readonly groupId: bigint; readonly objectId: bigint };
   readonly mediaPts: number;
   readonly timestampRounding: Options['timestampRounding'];
   readonly placement: Placement;
@@ -32,7 +32,7 @@ export type SeekRolePreparation = CommonRolePreparation & (
 export interface SeekRoleGroupProof {
   readonly resource: object;
   readonly epoch: object;
-  readonly location: Options['location'];
+  readonly location: CommonRolePreparation['location'];
   readonly source: { readonly namespace: readonly string[]; readonly name: string; readonly sourceKey: string };
   readonly placement: Placement;
   readonly nativeOffsetUs: FractionUs;
@@ -209,8 +209,8 @@ interface Options {
   readonly liveAssembler: CmafAssemblerLike;
   readonly createAssembler: NonNullable<MoqtPlayerConfig['createCmafAssembler']>;
   readonly tracks: readonly SeekTrack[];
-  readonly location: { readonly groupId: bigint; readonly objectId: bigint };
-  readonly mediaPts: number;
+  /** MSF-02 §7.2: each role's own target entry (Location, media time) in the timeline that names its track. */
+  readonly index: ReadonlyMap<Role, Pick<CommonRolePreparation, 'location' | 'mediaPts'>>;
   readonly timestampRounding: 'nearest' | 'floor';
   readonly targetMs: number;
   readonly maxObjects: number;
@@ -256,14 +256,15 @@ export class MseSeekPlayback {
 
   constructor(private readonly options: Options) {
     if (!options.source.beginSeek) throw new Error('Media adapter cannot establish an owned seek resource');
-    if (!Number.isFinite(options.targetMs) || options.targetMs < options.mediaPts
+    if (!Number.isFinite(options.targetMs) || [...options.index.values()].some(index => options.targetMs < index.mediaPts)
         || !Number.isFinite(options.preparationTimeoutMs) || options.preparationTimeoutMs <= 0) throw new RangeError('Invalid seek target or preparation deadline');
     if (!options.tracks.length || options.tracks.length > 2) throw new Error('Seek requires selected media outputs');
     for (const track of options.tracks) {
       if (this.outputs.has(track.role)) throw new Error('Seek requires distinct media roles');
+      const index = options.index.get(track.role)!;
       this.outputs.set(track.role, { track, work: inputWork(), retainedRawObjects: 0, retainedRawBytes: 0, highestEnteredGroup: null, placement: null, offset: null, lifetime: new AbortController(), candidate: null, hold: null, retired: false, nativeRetired: false, submitting: false, prepared: false, covered: false, ended: false, page: null, live: null,
         queued: [], queuedBytes: 0, preparationObjects: 0, preparationBytes: 0, input: new SeekCmafInput({
-        init: track.init, packaging: track.packaging, role: track.role, location: options.location, mediaPts: options.mediaPts, timestampRounding: options.timestampRounding,
+        init: track.init, packaging: track.packaging, locmaf: track.locmaf, role: track.role, location: index.location, mediaPts: index.mediaPts, timestampRounding: options.timestampRounding,
         maxObjects: options.maxObjects, maxBytes: options.maxBytes,
         ...(options.onDiscard ? { onDiscard: options.onDiscard } : {}),
       }) });
@@ -301,6 +302,31 @@ export class MseSeekPlayback {
     output.page = page;
     return { onObject: (object, input) => this.receive(output, page, object, input),
       onClosed: terminal => this.finish(output, page, terminal) };
+  }
+
+  async restartInput(): Promise<void> {
+    this.assertCurrent();
+    const outputs = [...this.outputs.values()].filter(output => !output.live && !output.ended);
+    const work = outputs.map(output => output.page?.work);
+    for (const output of outputs) {
+      this.assertOutput(output);
+      const page = output.page;
+      if (page) this.failPage(output, page, new Error('Historical input abandoned'));
+    }
+    // Submitted native work keeps its existing barrier; no global preparation gate.
+    await Promise.all(work.map(pending => pending?.catch(() => {})));
+    for (const output of outputs) {
+      this.assertCurrent();
+      if (!this.installed(output) || output.live || output.ended) continue;
+      this.assertOutput(output);
+      output.page = null;
+      if (output.hold) this.resumeHold(output, output.hold);
+      if (!this.installed(output)) continue;
+      this.assertOutput(output);
+      output.input.restart();
+      output.retainedRawObjects = output.retainedRawBytes = output.work.rawObjects = output.work.rawBytes = 0;
+      this.assertOutput(output);
+    }
   }
 
   /** Keeps the adopted consumer; the engine owns live ordering and stream admission. */
@@ -404,7 +430,7 @@ export class MseSeekPlayback {
     const output: Output = { track: snapshot.track, work: inputWork(), retainedRawObjects: 0, retainedRawBytes: 0, highestEnteredGroup: null, placement: freezePlacement(snapshot.placement), offset, lifetime: new AbortController(), candidate, hold: null,
       retired: false, nativeRetired: false, submitting: false, prepared: false, covered: false, ended: false,
       page: null, live: null, queued: [], queuedBytes: 0, preparationObjects: 0, preparationBytes: 0,
-      input: new SeekCmafInput({ init: snapshot.track.init, packaging: snapshot.track.packaging, role: snapshot.track.role,
+      input: new SeekCmafInput({ init: snapshot.track.init, packaging: snapshot.track.packaging, locmaf: snapshot.track.locmaf, role: snapshot.track.role,
         location: snapshot.location, mediaPts: snapshot.mediaPts, timestampRounding: snapshot.timestampRounding,
         retainTiming: boundaryMode, retainIntervals: groupMode, indexedGroupStart: groupMode,
         maxObjects: this.options.maxObjects, maxBytes: this.options.maxBytes,
@@ -758,7 +784,7 @@ export class MseSeekPlayback {
   }
   private coverage(output: Output, bytes: Uint8Array, placed: boolean) {
     const candidate = output.candidate;
-    if (!candidate) return seekChunkCoverage(bytes, output.input.context, this.options.targetMs);
+    if (!candidate) return seekChunkCoverage(bytes, output.input.context, this.options.targetMs, false, true);
     if (candidate.options.readiness === 'indexed-boundary' || candidate.options.readiness === 'indexed-group') {
       const evidence = seekChunkCoverage(bytes, output.input.context, undefined, candidate.group !== null);
       return { ...evidence, endTimeSeconds: evidence.endTimeSeconds + (placed ? candidate.offset : 0) };

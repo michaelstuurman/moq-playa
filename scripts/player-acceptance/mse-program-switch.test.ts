@@ -1,6 +1,7 @@
 /** Oracle controls only. No native MSE, video, PCM or Chrome qualification. */
 import { describe, expect, it } from 'vitest';
 import { assessMseProgramSwitch, mseProgramSwitchCases, prepareMseProgramSwitchVariant } from './mse-program-switch.mjs';
+import { mseProgramReady } from './mse-program-frame.mjs';
 import { prepareProgramSwitchVariant } from './program-switch.fixture.mjs';
 import type { ProgramSwitchVariant } from './program-switch.fixture.mjs';
 import type { MseProgramSwitchObservation, MseProgramSwitchPlan, MseProgramSnapshot, MseSelectionPoint } from './mse-program-switch.mjs';
@@ -59,6 +60,30 @@ function receipt(name: string, type: 'video' | 'audio', rawOrigin: number, wallM
     rebasedPtsTicks: String(wallMs), endTicks: String(wallMs + 500), timescale: 1000, offset,
     submittedAtMs: wallMs - 100, completedAtMs: wallMs - 50, state: 'appended', reason: null };
 }
+describe('native MSE scoring window readiness', () => {
+  const target = key('video-720');
+  const request = { requestedAtMs: 8000, frames: 120, hz: 440, target, width: 640, height: 360 };
+  const segment = receipt('video-720', 'video', 700000, 8750, 1); // [12.5, 13) with the native offset
+  const sample = { ...samples('view', true)[40]!, presentedMediaTimeS: 12.583333 };
+
+  it.each([12.083333, 12.333333, 13.041666])('waits outside target coverage at %s', presentedMediaTimeS => {
+    expect(mseProgramReady({ ...sample, presentedMediaTimeS }, [segment], request)).toBe(false);
+  });
+  it('requires a completed target video append by the frame callback', () => {
+    expect(mseProgramReady(sample, [segment], request)).toBe(true);
+    for (const change of [
+      { state: 'submitted' as const }, { completedAtMs: null }, { completedAtMs: sample.nativeFrameAtMs! + 1 },
+      { sourceKey: key('video-360') }, { mediaType: 'audio' as const }, { offset: null },
+    ]) expect(mseProgramReady(sample, [{ ...segment, ...change }], request), JSON.stringify(change)).toBe(false);
+  });
+  it('still requires the new program tone and allows refusal to continue on the old output', () => {
+    const program = { ...request, hz: 880 };
+    expect(mseProgramReady(sample, [segment], program)).toBe(false);
+    expect(mseProgramReady({ ...sample, audioPeakHz: 880 }, [segment], program)).toBe(true);
+    expect(mseProgramReady(sample, [], { ...request, target: null })).toBe(true);
+  });
+});
+
 function fixture(mode: 'program' | 'view' = 'program', outcome: 'adopt' | 'queue-refusal' = 'adopt') {
   const adopted = outcome === 'adopt', program = mode === 'program';
   const plan: MseProgramSwitchPlan = { mode, outcome, namespace, relayUrl, variant: structuredClone(variant),
@@ -84,7 +109,7 @@ function fixture(mode: 'program' | 'view' = 'program', outcome: 'adopt' | 'queue
     transportState: [{ url: relayUrl, openedAtMs: 1, closedAtMs: null }],
     nativeMse: { calls: [], buffers: [{ id: 0, mime: 'video/mp4; codecs="avc1.42c01e"', offset }, { id: 1, mime: 'audio/mp4; codecs="opus"', offset }] },
     programWire: { connections: 1, overflow: false, subscriptions: isBaseline ? baselineWire : [...baselineWire, ...newWire] },
-    mseProgram: { sources: 1, overflow: false, failures: [], segments: isBaseline ? segments.filter(item => (item.completedAtMs ?? Infinity) < 7500) : segments,
+    mseProgram: { sources: 1, retypes: [], overflow: false, failures: [], segments: isBaseline ? segments.filter(item => (item.completedAtMs ?? Infinity) < 7500) : segments,
       queues: isBaseline ? [] : [{ kind: adopted ? 'acquire' : 'refused', timeMs: 8150, roles: program ? ['video', 'audio'] : ['video'] }] },
     warmStart: null, decodedSource: null, playbackQuality: { before: null, reported: null, after: null },
     outputState: { presentedFrames: 100, currentTime: 10, audioRms: 0.08, audioContext: 'running', videoPaused: false, videoTime: 10, videoReadyState: 4, buffered: [[0, 30]] },
@@ -97,10 +122,11 @@ function fixture(mode: 'program' | 'view' = 'program', outcome: 'adopt' | 'queue
   return { plan, result };
 }
 
-it('reuses the relocated fixture implementation and registers four explicit-only native cases', () => {
+it('reuses the relocated fixture implementation and registers seven explicit-only native cases', () => {
   expect(prepareMseProgramSwitchVariant).toBe(prepareProgramSwitchVariant);
   expect(mseProgramSwitchCases.map(item => item.name)).toEqual(['mse-program-switch-reference-map', 'mse-program-switch-queue-refusal',
-    'mse-view-switch-reference-map', 'mse-view-switch-queue-refusal']);
+    'mse-view-switch-reference-map', 'mse-view-switch-queue-refusal', 'mse-view-switch-reinit',
+    'mse-program-switch-reinit', 'mse-program-switch-reinit-queue-refusal']);
 });
 
 it('accepts both changed facade dimensions from one joint program adoption', () => {
@@ -169,4 +195,65 @@ describe.each(['program', 'view'] as const)('%s native MSE acceptance oracle', m
     f.result.observed.mseProgram.segments.push(receipt(mode === 'program' ? 'video-1080' : 'video-720', 'video', 90000, 12000, 500));
     expect(assessMseProgramSwitch(f.result, f.plan).failures).toContain('refusal-submitted-target');
   });
+});
+
+it('requires completed same-MIME reinitialization, a joined range and fresh larger frames', () => {
+  const { plan, result } = fixture('view');
+  plan.variant.reinit = 'view';
+  Object.assign(plan.variant.tracks.viewVideo, { codec: 'avc1.42c028', init: 'AQID' });
+  Object.assign(plan.expected, { videoWidth: 1280, videoHeight: 720 });
+  for (const sample of result.observed.samples) if (sample.wallMs >= result.targetFromMs) {
+    Object.assign(sample, { videoWidth: 1280, videoHeight: 720, nativeFrameWidth: 1280, nativeFrameHeight: 720 });
+  }
+  const failures = () => assessMseProgramSwitch(result, plan).failures;
+  expect(failures()).toContain('adapter-reconfiguration');
+  result.observed.mseProgram.retypes.push({ role: 'video', codec: 'avc1.42c028', init: 'AQID',
+    startedAtMs: 8110, settledAtMs: 8140, failed: false });
+  expect(failures()).toEqual([]);
+  result.observed.samples.at(-1)!.nativeFrameHeight = 360;
+  expect(failures()).toContain('output-native-video-identity');
+  result.observed.mseProgram.retypes[0]!.settledAtMs = 8200;
+  expect(failures()).toContain('adapter-reconfiguration');
+  for (const sample of result.observed.samples) sample.bufferedRanges = [];
+  expect(failures()).toContain('buffered-join');
+});
+
+it('requires a refused view to restore its single video buffer after queue refusal', () => {
+  const { plan, result } = fixture('view', 'queue-refusal');
+  plan.variant.reinit = 'view';
+  const { viewVideo, oldVideo } = plan.variant.tracks;
+  const sensor = result.observed.mseProgram;
+  sensor.queues[0]!.coverageEnd = 14;
+  for (const [i, track] of [viewVideo, oldVideo].entries()) {
+    const codec = 'avc1.42c028', init = String(i), startedAtMs = 8110 + i * 50;
+    Object.assign(track, { codec, init });
+    sensor.retypes.push({ role: 'video', codec, init, startedAtMs, settledAtMs: startedAtMs + 10, failed: false });
+  }
+  const failures = () => assessMseProgramSwitch(result, plan).failures;
+  expect(failures()).toEqual([]);
+  Object.assign(sensor.retypes[1]!, { startedAtMs: 8140, settledAtMs: 8145 });
+  expect(failures()).toContain('adapter-reconfiguration');
+});
+
+it('requires reverse restoration on the same buffer and fresh old output beyond refusal coverage', () => {
+  const { plan, result } = fixture('program', 'queue-refusal');
+  plan.variant.reinit = 'program';
+  const { nextVideo, nextAudio, oldAudio, oldVideo } = plan.variant.tracks;
+  const sensor = result.observed.mseProgram;
+  const queue = sensor.queues[0]!;
+  queue.coverageEnd = 14;
+  for (const [i, track] of [nextVideo, nextAudio, oldAudio, oldVideo].entries()) {
+    const codec = ['avc1.42c028', 'opus', 'opus', 'avc1.42c01e'][i]!, init = String(i);
+    Object.assign(track, { codec, init });
+    const startedAtMs = 8115 + i * 20;
+    sensor.retypes.push({ role: track.role, codec, init, startedAtMs, settledAtMs: startedAtMs + 10, failed: false });
+    if (track.role === 'video') result.observed.nativeMse!.calls.push({ bufferId: 0, mime: `video/mp4; codecs="${codec}"`,
+      timeMs: startedAtMs + 5, offsetBefore: offset, offsetAfter: offset, error: null });
+  }
+  const failures = () => assessMseProgramSwitch(result, plan).failures;
+  expect(failures()).toEqual([]);
+  queue.coverageEnd = 40;
+  expect(failures()).toContain('old-output-coverage');
+  sensor.retypes.pop();
+  expect(failures()).toContain('adapter-reconfiguration');
 });

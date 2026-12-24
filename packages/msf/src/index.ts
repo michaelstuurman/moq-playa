@@ -42,7 +42,7 @@ export type {
     Msf01DeltaOpKind,
 } from './types.js';
 
-export { MSF_VERSION, CATALOG_TRACK_NAME, CMSF_SAP_EVENT_TYPE, LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS } from './types.js';
+export { MSF_VERSION, CATALOG_TRACK_NAME, CMSF_SAP_EVENT_TYPE, LOCMAF_VERSION, SUPPORTED_LOCMAF_VERSIONS, SUPPORTED_PACKAGINGS } from './types.js';
 
 // ─── Catalog parsing ─────────────────────────────────────────────────
 
@@ -68,7 +68,7 @@ export { parseDeltaUpdate, applyCatalogUpdate } from './delta.js';
 
 // ─── Track selection ─────────────────────────────────────────────────
 
-export { groupByRender, groupByAlt, selectVideoAltGroup, selectTrack, resolveDependencies, resolveTrackDependencies, isTrackPackagingSupported } from './selection.js';
+export { groupByRender, groupByAlt, selectVideoAltGroup, selectTrack, resolveDependencies, resolveTrackDependencies, isTrackPackagingSupported, locmafVersionOf } from './selection.js';
 export {
     fieldsFromCatalogText, namespaceDisplay, contextFields, resolveTrackNamespace,
     identityKey, trackIdentityKey, namespaceFieldsOf, sameNamespaceFields,

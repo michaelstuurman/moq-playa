@@ -1,14 +1,30 @@
 /**
  * Per-track constants a LOCMAF receiver takes from the CMAF Header.
  *
+ * The box tree is walked by {@link ./iso-box.js} so every malformation is
+ * reported with its draft section and byte offset; the fields of the located
+ * tkhd, mdhd, hdlr, trex, frma, schm and tenc boxes are read with
+ * `@svta/cml-iso-bmff` readers.
+ *
  * @see draft-einarsson-moq-locmaf-01 section 4.1 (single trak), section 6
  *   step 3 (track_ID, mdhd.timescale, trex defaults, tenc defaults), section 13
  * @module
  */
 
+import {
+    createIsoBoxReadCursor,
+    readFrma,
+    readHdlr,
+    readMdhd,
+    readSchm,
+    readTenc,
+    readTkhd,
+    readTrex,
+    type IsoBoxReadCursor,
+} from '@svta/cml-iso-bmff';
 import { LocmafFormatError } from './errors.js';
 import type { LocmafReadBudget } from './read-budget.js';
-import { childBoxes, findChild, readBoxHeader, viewOf, fourccAt, type IsoBoxHeader } from './iso-box.js';
+import { childBoxes, findChild, readBoxHeader, viewOf, type IsoBoxHeader } from './iso-box.js';
 
 /** Reconstruction inputs from the CMAF Header (section 15.1, last paragraph). */
 export interface LocmafTrackContext {
@@ -26,6 +42,8 @@ export interface LocmafTrackContext {
     readonly defaultSampleFlags: number;
     /** hdlr.handler_type, e.g. `vide` or `soun` (empty without hdlr). */
     readonly handlerType: string;
+    /** The trak carries an EditListBox (edts with elst), false when omitted. This decides the canonical trun version (section 15.6). */
+    readonly hasEditList?: boolean;
     /** Type of the first sample entry, e.g. `avc1` or `encv`, or null when stsd has none. */
     readonly sampleEntryType: string | null;
     /** Sample entry type, or the frma original format for encv/enca; null without a sample entry. */
@@ -58,6 +76,27 @@ function requireContent(box: IsoBoxHeader, bytes: number): void {
 }
 
 /**
+ * Read the fields of a box the walker located, with a `@svta/cml-iso-bmff`
+ * reader on a cursor over its content. CML's readers throw a RangeError when
+ * the box is too short for its fields; that is reported as an error of
+ * `section` at the box, matching the walker's own malformation reports.
+ */
+function readFields<T>(
+    buf: Uint8Array,
+    box: IsoBoxHeader,
+    reader: (cursor: IsoBoxReadCursor) => T,
+    section: string = SECTION,
+): T {
+    try {
+        return reader(createIsoBoxReadCursor(buf.subarray(box.contentStart, box.end)));
+    } catch (error) {
+        // Any other error is a defect, not a malformed Header.
+        if (!(error instanceof RangeError)) throw error;
+        throw new LocmafFormatError(section, box.start, `'${box.type}' box too short for its fields`);
+    }
+}
+
+/**
  * Parse a CMAF Header (ftyp + moov) into the LOCMAF track context.
  *
  * The sample entry is not a reconstruction input (section 6 step 3 names
@@ -65,8 +104,8 @@ function requireContent(box: IsoBoxHeader, bytes: number): void {
  * entry is accepted with no protection information.
  *
  * @throws {LocmafFormatError} section 4.1 unless exactly one trak; section 6 for
- *   a missing or malformed moov, trak, tkhd, mdhd or matching trex; section 13
- *   for a malformed protection scheme box.
+ *   a missing moov, tkhd, mdia, mdhd, mvex or matching trex, or a malformed moov,
+ *   trak, tkhd, mdhd, hdlr or trex. Section 13 for a malformed protection scheme box.
  */
 export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBudget): LocmafTrackContext {
     if (init.length < 8) {
@@ -93,22 +132,17 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
     }
 
     const tkhd = need(findChild(init, trak.contentStart, trak.end, 'tkhd', SECTION, budget), 'tkhd', trak.start);
-    const tkhdV1 = init[tkhd.contentStart] === 1;
-    requireContent(tkhd, tkhdV1 ? 24 : 16);
-    const trackId = view.getUint32(tkhd.contentStart + (tkhdV1 ? 20 : 12));
+    const { trackId } = readFields(init, tkhd, readTkhd);
+
+    const edts = findChild(init, trak.contentStart, trak.end, 'edts', SECTION, budget);
+    const hasEditList = edts !== undefined && findChild(init, edts.contentStart, edts.end, 'elst', SECTION, budget) !== undefined;
 
     const mdia = need(findChild(init, trak.contentStart, trak.end, 'mdia', SECTION, budget), 'mdia', trak.start);
     const mdiaChildren = childBoxes(init, mdia.contentStart, mdia.end, SECTION, budget);
     const mdhd = need(mdiaChildren.find((b) => b.type === 'mdhd'), 'mdhd', mdia.start);
-    const mdhdV1 = init[mdhd.contentStart] === 1;
-    requireContent(mdhd, mdhdV1 ? 24 : 16);
-    const timescale = view.getUint32(mdhd.contentStart + (mdhdV1 ? 20 : 12));
+    const { timescale } = readFields(init, mdhd, readMdhd);
     const hdlr = mdiaChildren.find((b) => b.type === 'hdlr');
-    let handlerType = '';
-    if (hdlr !== undefined) {
-        requireContent(hdlr, 12);
-        handlerType = fourccAt(init, hdlr.contentStart + 8);
-    }
+    const handlerType = hdlr === undefined ? '' : readFields(init, hdlr, readHdlr).handlerType;
 
     const minf = mdiaChildren.find((b) => b.type === 'minf');
     const stbl = minf && findChild(init, minf.contentStart, minf.end, 'stbl', SECTION, budget);
@@ -127,51 +161,55 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
     let defaultKid: Uint8Array | null = null;
     let constantIv: Uint8Array | null = null;
     let schemeType: string | null = null;
-    const fixed = entry === undefined ? undefined : protectedEntryFieldsLength(init, entry);
+    const fixed = entry === undefined ? undefined : protectedEntryFieldsLength(init, entry, init[stsd!.contentStart]!);
     if (entry !== undefined && fixed !== undefined) {
         const sinf = childBoxes(init, entry.contentStart + fixed, entry.end, '13', budget).find((b) => b.type === 'sinf');
         if (sinf !== undefined) {
             const sinfChildren = childBoxes(init, sinf.contentStart, sinf.end, '13', budget);
             const frma = sinfChildren.find((b) => b.type === 'frma');
-            if (frma !== undefined && frma.end - frma.contentStart >= 4) codecFourcc = fourccAt(init, frma.contentStart);
+            if (frma !== undefined) codecFourcc = readFields(init, frma, readFrma, '13').dataFormat;
             const schm = sinfChildren.find((b) => b.type === 'schm');
-            if (schm !== undefined && schm.end - schm.contentStart >= 8) schemeType = fourccAt(init, schm.contentStart + 4);
+            if (schm !== undefined) schemeType = readFields(init, schm, readSchm, '13').schemeType;
             const schi = sinfChildren.find((b) => b.type === 'schi');
             const tenc = schi && findChild(init, schi.contentStart, schi.end, 'tenc', '13', budget);
             if (tenc !== undefined) {
-                const c = tenc.contentStart;
-                if (tenc.end - c < 24) {
-                    throw new LocmafFormatError('13', tenc.start, 'tenc box too short');
-                }
-                isProtected = init[c + 6] === 1;
-                perSampleIvSize = init[c + 7]!;
-                budget?.claimBytes(16);
-                defaultKid = init.slice(c + 8, c + 24);
+                const fields = readFields(init, tenc, readTenc, '13');
+                isProtected = fields.defaultIsProtected === 1;
+                perSampleIvSize = fields.defaultPerSampleIvSize;
+                // CML returns views of the init; the context keeps its own
+                // copies, and the read budget is charged before each copy.
+                budget?.claimBytes(fields.defaultKid.length);
+                defaultKid = fields.defaultKid.slice();
                 if (isProtected && perSampleIvSize === 0) {
-                    if (tenc.end - c < 25 || tenc.end - c < 25 + init[c + 24]!) {
-                        throw new LocmafFormatError('13', tenc.start, 'tenc constant IV truncated');
+                    if (fields.defaultConstantIv === undefined) {
+                        throw new LocmafFormatError('13', tenc.start, 'tenc constant IV missing');
                     }
-                    budget?.claimBytes(init[c + 24]!);
-                    constantIv = init.slice(c + 25, c + 25 + init[c + 24]!);
+                    budget?.claimBytes(fields.defaultConstantIv.length);
+                    constantIv = fields.defaultConstantIv.slice();
                 }
             }
         }
     }
 
     const mvex = need(moovChildren.find((b) => b.type === 'mvex'), 'mvex', moov.start);
-    const trex = childBoxes(init, mvex.contentStart, mvex.end, SECTION, budget)
-        .find((b) => b.type === 'trex' && b.end - b.contentStart >= 24 && view.getUint32(b.contentStart + 4) === trackId);
+    let trex: ReturnType<typeof readTrex> | undefined;
+    for (const child of childBoxes(init, mvex.contentStart, mvex.end, SECTION, budget)) {
+        if (child.type !== 'trex') continue;
+        const fields = readFields(init, child, readTrex);
+        if (fields.trackId === trackId) trex ??= fields;
+    }
     if (trex === undefined) {
         throw new LocmafFormatError(SECTION, mvex.start, `no trex for track ${trackId}`);
     }
     return {
         trackId,
         timescale,
-        defaultSampleDescriptionIndex: view.getUint32(trex.contentStart + 8),
-        defaultSampleDuration: view.getUint32(trex.contentStart + 12),
-        defaultSampleSize: view.getUint32(trex.contentStart + 16),
-        defaultSampleFlags: view.getUint32(trex.contentStart + 20),
+        defaultSampleDescriptionIndex: trex.defaultSampleDescriptionIndex,
+        defaultSampleDuration: trex.defaultSampleDuration,
+        defaultSampleSize: trex.defaultSampleSize,
+        defaultSampleFlags: trex.defaultSampleFlags,
         handlerType,
+        hasEditList,
         sampleEntryType: entry?.type ?? null,
         codecFourcc,
         isProtected,
@@ -187,12 +225,15 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
  * entry (encv: VisualSampleEntry, enca: AudioSampleEntry including the
  * QuickTime v1/v2 extensions), or undefined for any other entry.
  */
-function protectedEntryFieldsLength(buf: Uint8Array, entry: IsoBoxHeader): number | undefined {
+function protectedEntryFieldsLength(buf: Uint8Array, entry: IsoBoxHeader, stsdVersion: number): number | undefined {
     if (entry.type === 'encv') return 78;
     if (entry.type !== 'enca') return undefined;
     if (entry.end - entry.contentStart < 28) {
         throw new LocmafFormatError('13', entry.start, 'enca sample entry too short');
     }
+    // ISO/IEC 14496-12, 12.2.3: AudioSampleEntry/AudioSampleEntryV1 have 28 fixed bytes.
+    // In stsd v1, keep that fallback for unknown entry versions too.
+    if (stsdVersion === 1) return 28;
     const version = viewOf(buf).getUint16(entry.contentStart + 8);
     return version === 1 ? 44 : version === 2 ? 64 : 28;
 }

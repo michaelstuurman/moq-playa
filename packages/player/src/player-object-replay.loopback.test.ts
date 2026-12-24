@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 /**
  * Same-track alias reuse may deliver an immutable Object more than once: the
  * adapter admits a resubscription onto an alias still guarded by an ordinary
@@ -53,8 +54,8 @@ function videoChunks(count: number, duration?: number): Uint8Array[] {
 function locmafObjects(count: number): Array<{ payload: Uint8Array; bytes: Uint8Array }> {
   const context = parseLocmafTrackContext(init.video);
   const state = new LocmafGroupState();
-  const encoder = new LocmafEncoder();
-  const decoder = new LocmafTrackDecoder(init.video);
+  const encoder = new LocmafEncoder({ version: '0.3' });
+  const decoder = new LocmafTrackDecoder(init.video, { version: '0.3' });
   return videoChunks(count).map((source, i) => {
     const id = BigInt(i);
     const object = encoder.encode(source, state, context, false, id);
@@ -255,7 +256,7 @@ describe('replayed Object locations on the MSE paths', () => {
       let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
       let entered = false;
       owner.subscriptionManager.objectTransform = async object => { entered = true; await gate; return object; };
-      const full = serializeLocmafObject(new LocmafEncoder().encode(videoChunks(2)[1]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, 1n));
+      const full = serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(videoChunks(2)[1]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, 1n));
       await second(1n, full);
       expect(entered).toBe(true);
       owner.flushForLivenessRestart(h.videoLivenessTrack);
@@ -293,7 +294,7 @@ describe('replayed Object locations on the MSE paths', () => {
       const objects = locmafObjects(3), current = await h.openVideoStream();
       await current(0n, objects[0]!.payload); await current(1000n, objects[1]!.payload);
       const retry = await h.openVideoStream();
-      const full = serializeLocmafObject(new LocmafEncoder().encode(videoChunks(2)[1]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, 1n));
+      const full = serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(videoChunks(2)[1]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, 1n));
       await retry(1n, full); await retry(2n, objects[2]!.payload);
       expect(mdats(h.appended)).toEqual(objects.map(object => split(object.bytes)[1])); expect(h.errors).toEqual([]);
     } finally { await h.destroy(); }
@@ -307,7 +308,7 @@ describe('replayed Object locations on the MSE paths', () => {
       const discard = vi.spyOn(h.player as unknown as { discardMediaInput(input: object | undefined, reason: string): void }, 'discardMediaInput');
       manager.objectProvenance = { capture: (_source, object) => ({ id: object.objectId }),
         discarded: () => {} };
-      const full = (id: number) => serializeLocmafObject(new LocmafEncoder().encode(videoChunks(4)[id]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, BigInt(id)));
+      const full = (id: number) => serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(videoChunks(4)[id]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, BigInt(id)));
       await current(0n, objects[0]!.payload); await current(2n, full(2));
       const late = await h.openVideoStream(); await late(1n, full(1)); await current(3n, objects[3]!.payload);
       expect(mdats(h.appended)).toEqual([0, 2, 3].map(index => split(objects[index]!.bytes)[1]));
@@ -493,7 +494,7 @@ it('a changed Header retires all groups across aliases before replacing their sh
       if (object.groupId === 2n && object.objectId === 2n) { entered = true; await gate; }
       return object;
     };
-    const full = (id: number) => serializeLocmafObject(new LocmafEncoder().encode(chunks[id]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, BigInt(id)));
+    const full = (id: number) => serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(chunks[id]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, BigInt(id)));
     await old(2n, full(2)); expect(entered).toBe(true);
     const prior = [...owner.locmafDecoders.values()][0]!;
     const changed = new Uint8Array(init.video.length + 8); changed.set(init.video);
@@ -526,7 +527,7 @@ it('public FETCH recovers the same alias after changed Header retires its prior 
       if (object.groupId === 2n && object.objectId === 2n) { entered = true; await gate; }
       return object;
     };
-    const full = (id: number) => serializeLocmafObject(new LocmafEncoder().encode(chunks[id]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, BigInt(id)));
+    const full = (id: number) => serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(chunks[id]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, BigInt(id)));
     await old(2n, full(2)); expect(entered).toBe(true);
     const changed = new Uint8Array(init.video.length + 8); changed.set(init.video);
     new DataView(changed.buffer).setUint32(init.video.length, 8);
@@ -569,7 +570,7 @@ it.each([false, true])('an unchanged Header preserves accepted work in another g
       if (object.groupId === 2n && object.objectId === 2n) { entered = true; await gate; }
       return object;
     };
-    const full = serializeLocmafObject(new LocmafEncoder().encode(chunks[2]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, 2n));
+    const full = serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(chunks[2]!, new LocmafGroupState(), parseLocmafTrackContext(init.video), false, 2n));
     await old(2n, full); expect(entered).toBe(true);
     const header = await h.openVideoStream(VIDEO_ALIAS, 3n);
     await header(0n, serializeLocmafObject({ kind: 'rawBoxes', boxes: init.video }));
@@ -592,7 +593,7 @@ it('a changed video Header leaves the independent audio decoder and accepted tra
     const context = parseLocmafTrackContext(init.audio);
     const audioChunks = [0n, 1n].map(id => buildChunk({ trackId: 22, bmdt: 48000n + id * 1024n,
       samples: [{ duration: 1024, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(7, 8, 9, Number(id)) }));
-    const full = (id: number) => serializeLocmafObject(new LocmafEncoder().encode(audioChunks[id]!, new LocmafGroupState(), context, false, BigInt(id)));
+    const full = (id: number) => serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(audioChunks[id]!, new LocmafGroupState(), context, false, BigInt(id)));
     stream = await h.server.openSubgroup(AUDIO_ALIAS, 2n, 0n, { publisherPriority: 128 });
     await h.server.sendObject(stream, 0n, full(0)); await flush(256);
     const owner = h.player as unknown as {
@@ -655,6 +656,7 @@ async function ownedLocmafFixture() {
     } };
   server.onSubscribe = (id, _ns, name) => { requests.push({ id, name: dec.decode(name) }); };
   server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, requests)) return;
     if (message.fetch.fetchType !== 1) throw new Error('Expected standalone history');
     fetches.push({ id, name: dec.decode(message.fetch.trackName), group: message.fetch.startLocation.group, object: message.fetch.startLocation.object });
   };

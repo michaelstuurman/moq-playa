@@ -223,7 +223,7 @@ export interface VideoRendererLike extends VideoPlayoutCounters {
   /** Release resources. MUST close() all held frames. */
   destroy(): void;
 
-  /** Callback: first frame was rendered. */
+  /** Call on the first successful presentation; required for video startup reporting. */
   onFirstFrame: (() => void) | null;
 
   /** Callback: frame was rendered (for sync feedback). */
@@ -463,6 +463,8 @@ export interface MediaSeekResource {
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (packaging: "cmaf" in catalog)
  */
 export interface MediaSourceLike extends VideoPlayoutCounters {
+  /** Whether startup is held before playback; omission means not pending. */
+  isStartupPending?(): boolean;
   /** Drop display history for a viewer pause or seek; preserve totals. Recovery is not a break.
    * Omit when display intervals are not measured. */
   breakVideoContinuity?(): void;
@@ -646,8 +648,25 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
    */
   tryRecoverBufferedGap?(error: Error): boolean;
 
+  /**
+   * Seek playing live media into the newest buffered range, crossing any hole,
+   * without flushing. False when paused, not yet started, or already within the
+   * adapter's live-edge target of that range's end.
+   */
+  seekToLiveEdge?(): boolean;
+
+  /** Arm or cancel a live resume across a pause hole; omission retains the current position. */
+  setLiveResumePending?(pending: boolean): void;
+
   /** Per-source replay state; display names remain unchanged when an opaque key is supplied. */
   getCommittedGroupFloor?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): bigint | undefined;
+  /**
+   * Read-only: Synchronously query this source without side effects. True discards
+   * the group as stale. False permits further checks and does not guarantee append.
+   * The player uses this verdict for either media type. If omitted, it rejects
+   * groups below getCommittedGroupFloor when available.
+   */
+  isStaleGroup?(mediaType: 'video' | 'audio', trackName: string, groupId: bigint, sourceKey?: string): boolean;
   clearTimeline?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): void;
 
   /**
@@ -735,6 +754,10 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
     from: number; to: number; holeSec: number; waitedMs: number;
     bufferedRanges: string;
   }) => void) | null;
+
+  /** Post-action watchdog signal, owned by MoqtPlayer; excludes diagnostic bail-outs and fatal rung 4.
+   * Rung 1 `seek` is same-position; `nudge` is forward. Rung 3 `seek` targets live. */
+  onPlayheadRecovery?: ((info: { rung: 1 | 2 | 3; method: 'nudge' | 'seek' | 'pulse' }) => void) | null;
 
   /**
    * OPTIONAL playback-intent contract.

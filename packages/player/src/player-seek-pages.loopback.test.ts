@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { describe, expect, it, vi, type MockInstance } from 'vitest';
 import { decodeFetchLocationFilter, createControlCodec, encodeFetchHeader, encodeFetchObject, FetchFlags, FetchSubgroupMode, varint, writeVarint, varintEncodingLength, MAX_VARINT, MAX_VI64 } from '@openmoq/transport';
 import { MoqtConnection } from '@openmoq/webtransport';
@@ -18,7 +19,7 @@ const entries = locations.map(([mediaPts, location, wallclockTime]) => ({ mediaP
 const expectedPayloads = [Uint8Array.of(41, 42, 43, 44), Uint8Array.of(51, 52, 53, 54)];
 
 function objects() {
-  const encoder = new LocmafEncoder(), state = new LocmafGroupState(), context = parseLocmafTrackContext(init);
+  const encoder = new LocmafEncoder({ version: '0.3' }), state = new LocmafGroupState(), context = parseLocmafTrackContext(init);
   return [4000n, 6000n].map((bmdt, index) => {
     const cmaf = buildChunk({ trackId: 1, bmdt, samples: [{ duration: 2000, size: 4, flags: index ? NON_SYNC_FLAGS : SYNC_FLAGS }], mdat: expectedPayloads[index]! });
     const object = encoder.encode(cmaf, state, context, false, BigInt(index));
@@ -96,6 +97,7 @@ async function fixture(draft: 14 | 16 | 18 | 22, live: boolean, indexed: readonl
     return published.get(alias) ?? null;
   });
   server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, subscriptions)) return;
     const request = message.fetch;
     if (request.fetchType !== 1) throw new Error('Expected standalone historical FETCH');
     const raw = message.parameters.get(0x21n)?.[0];
@@ -190,9 +192,9 @@ async function fixture(draft: 14 | 16 | 18 | 22, live: boolean, indexed: readonl
 }
 
 it('fixture full+delta preserves exact indexed media time; the delta cannot start a fresh decoder', () => {
-  const isolated = new LocmafTrackDecoder(init);
+  const isolated = new LocmafTrackDecoder(init, { version: '0.3' });
   expect(isolated.push(3n, 1n, payloads[1]!).kind).toBe('rejected');
-  const retained = new LocmafTrackDecoder(init);
+  const retained = new LocmafTrackDecoder(init, { version: '0.3' });
   for (let index = 0; index < 2; index++) {
     const decoded = retained.push(3n, BigInt(index), payloads[index]!);
     expect(decoded.kind).toBe('chunk');
@@ -334,7 +336,7 @@ describe.each([14, 16, 18, 22] as const)('public historical page boundary draft 
       f.complete(0); await flush(128); f.land(); await flush(512);
       expect(f.fetches).toHaveLength(2);
       await f.server.rejectFetch(f.fetches[1]!.id, 3n, 'history no longer cached'); await flush(512);
-      expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Historical video retrieval stopped/);
+      expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Historical .*retrieval stopped/);
       expect(f.player.state).toBe('paused'); expect(f.resources[0]!.current).toBe(true);
       f.advance(5.5); expect(f.player.playbackPositionMs).toBe(5125); // Paused reads stay cached.
       f.player.play(); await flush(512);
@@ -407,7 +409,7 @@ describe.each([18, 22] as const)('seek role error authority draft %s', draft => 
       await f.server.rejectFetch(f.fetches[1]!.id, 3n, 'range no longer cached'); await flush(512);
       expect(reads).toBeGreaterThan(0); expect(f.player.state).toBe('paused');
       if (cancelRole) expect(f.errors).toEqual([]);
-      else { expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Historical video retrieval stopped/); }
+      else { expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Historical .*retrieval stopped/); }
     } finally { await f.destroy(); }
   });
 });

@@ -6,11 +6,24 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { locmafVersionOf } from './selection.js';
 import { buildCatalog } from './catalog-builder.js';
 import { parseMsfCatalog } from './catalog-msf00.js';
 import { parseCatalogAuto } from './catalog-detect.js';
 
 describe('buildCatalog', () => {
+  it('writes packaging metadata verbatim only on tracks that declare it', () => {
+    const packagingMetadata = 'extra=value;version=0.4';
+    const plain = { name: 'plain', packaging: 'cmaf', isLive: true } as const;
+    const bytes = buildCatalog({ tracks: [
+      { name: 'video', packaging: 'locmaf', isLive: true, packagingMetadata }, plain,
+    ] });
+    const { tracks } = JSON.parse(new TextDecoder().decode(bytes));
+    expect(tracks[1]).toEqual(plain);
+    expect(tracks[0].packagingMetadata).toBe(packagingMetadata);
+    expect(locmafVersionOf(parseCatalogAuto(bytes).tracks[0]!)).toBe('0.4');
+  });
+
   it('round-trips alternative, language and label fields without changing defaults', () => {
     for (const version of [1, '1'] as const) {
       const catalog = parseCatalogAuto(buildCatalog({ version, tracks: [
@@ -151,6 +164,29 @@ describe('buildCatalog', () => {
     expect(json.tracks[0].width).toBeUndefined();
     expect(json.tracks[0].framerate).toBeUndefined();
     expect(json.tracks[0].bitrate).toBeUndefined();
+    expect(json.tracks[0]).not.toHaveProperty('mimeType');
+    expect(json.tracks[0]).not.toHaveProperty('depends');
+  });
+
+  const timelineTracks = [
+    { name: 'video', packaging: 'cmaf', isLive: true, role: 'video', codec: 'avc1.640028' },
+    { name: 'timeline', packaging: 'mediatimeline', isLive: true, mimeType: 'application/json', depends: ['video'] },
+  ] as const;
+
+  it('writes depends and mimeType for a media timeline track', () => {
+    const json = JSON.parse(new TextDecoder().decode(buildCatalog({ tracks: timelineTracks })));
+    expect(json.tracks[1]).toEqual({
+      name: 'timeline', packaging: 'mediatimeline', isLive: true, mimeType: 'application/json', depends: ['video'],
+    });
+  });
+
+  it('round-trips a media timeline track through parseMsfCatalog and parseCatalogAuto', () => {
+    const msf00 = parseMsfCatalog(buildCatalog({ tracks: timelineTracks }), 'test');
+    expect(msf00.tracks[1]).toMatchObject({ packaging: 'mediatimeline', mimeType: 'application/json', depends: ['video'] });
+    for (const version of [1, '1'] as const) {
+      const catalog = parseCatalogAuto(buildCatalog({ version, tracks: timelineTracks }));
+      expect(catalog.tracks[1]).toMatchObject({ packaging: 'mediatimeline', mimeType: 'application/json', depends: ['video'] });
+    }
   });
 });
 

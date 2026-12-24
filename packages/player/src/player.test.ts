@@ -88,6 +88,9 @@ function createMockAdapter(): MoqtConnection & {
     requestUpdate: vi.fn(async () => varint(nextRequestId++)),
     unsubscribe: vi.fn(async () => {}),
     fetch: vi.fn(async () => varint(nextRequestId++)),
+    joiningFetch: vi.fn(async (options: Parameters<MoqtConnection['joiningFetch']>[0]) => {
+      const id = varint(nextRequestId++); options.onRequestId?.(id); return id;
+    }),
     fetchCancel: vi.fn(async () => {}),
     // Mirrors the real contract: the pre-send ownership hook fires between
     // request-ID allocation and wire emission, so a caller can register before
@@ -738,15 +741,31 @@ describe('MoqtPlayer', () => {
     );
   });
 
+  it('destroys after a fatal error on an already closed mock session', async () => {
+    const adapter = createMockAdapter(), player = new MoqtPlayer(createConfig(adapter));
+    const loading = player.load();
+    await resolveConnect(adapter);
+    // Model a post-close error with no subsequent onClose callback.
+    (adapter.session as unknown as { state: string }).state = 'closed';
+    adapter._triggerError(new MoqtConnectionError('transport lost', { errorSource: 'transport', isFatal: true }));
+    await expect(loading).rejects.toThrow('during establishment');
+    let destroyed = false;
+    const destruction = player.destroy().then(() => { destroyed = true; });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(destroyed).toBe(true);
+    await destruction;
+  });
+
   it('emits session_closed when adapter closes', async () => {
     const adapter = createMockAdapter();
     const player = new MoqtPlayer(createConfig(adapter));
     const fn = vi.fn();
     player.on('session_closed', fn);
-    player.load();
+    const loading = player.load();
     await resolveConnect(adapter);
 
     adapter._triggerClose(0, 'clean close');
+    await expect(loading).rejects.toThrow('during establishment');
 
     expect(fn).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1686,8 +1705,8 @@ describe('MoqtPlayer', () => {
   // ─── PUBLISH_DONE (§9.12) ────────────────────────────────
 
   describe('PUBLISH_DONE handling (§9.12)', () => {
-    async function loadAndSubscribeMedia(adapter: ReturnType<typeof createMockAdapter>) {
-      const player = new MoqtPlayer(createConfig(adapter));
+    async function loadAndSubscribeMedia(adapter: ReturnType<typeof createMockAdapter>, extra: Partial<MoqtPlayerConfig> = {}) {
+      const player = new MoqtPlayer({ ...createConfig(adapter), ...extra });
       const loadPromise = player.load();
       await resolveConnect(adapter);
       await loadPromise;
@@ -1793,6 +1812,29 @@ describe('MoqtPlayer', () => {
 
         expect(fn).not.toHaveBeenCalled();
         expect((adapter.subscribe as any).mock.calls.length).toBe(before);
+      });
+
+      it('a recovery resubscribe keeps the configured delivery timeouts (d18 §10.2.3)', async () => {
+        for (const draft of [16, 18] as const) {
+          const adapter = createMockAdapter();
+          adapter.draftVersion = draft;
+          await loadAndSubscribeMedia(adapter, { deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 });
+          const videoReqId = await (adapter.subscribe as any).mock.results[1]?.value;
+          const before = (adapter.subscribe as any).mock.calls.length;
+          adapter._triggerMessage({
+            type: 'PUBLISH_DONE',
+            requestId: videoReqId,
+            // TOO_FAR_BEHIND is 0x06 on drafts 14/16 and 0x05 from draft 18.
+            statusCode: varint(draft === 16 ? 0x6 : 0x5),
+            streamCount: varint(5),
+            errorReason: 'too far behind',
+          } as ControlMessage);
+          await vi.waitFor(() => expect((adapter.subscribe as any).mock.calls.length).toBeGreaterThan(before));
+          const resub = (adapter.subscribe as any).mock.calls[before][2];
+          expect(resub.subscriptionFilter, `draft ${draft}`).toEqual({ type: 'NextGroupStart' });
+          expect(resub.deliveryTimeout, `draft ${draft}`).toEqual(varint(3000n));
+          expect(resub.subgroupDeliveryTimeout, `draft ${draft}`).toEqual(draft === 18 ? varint(2500n) : undefined);
+        }
       });
 
       it('emits track_resubscribe on draft-18 0x05', async () => {
@@ -2476,6 +2518,64 @@ describe('MoqtPlayer', () => {
   // ─── Subscription Parameters (§9.2.2) ──────────────────────────
 
   describe('subscription parameters (§9.2.2)', () => {
+    /** Load with `extra` config on a session of `draft`, deliver `catalogJson`, return the media SUBSCRIBE options. */
+    async function mediaSubscribeOptions(extra: Partial<MoqtPlayerConfig>, draft: 16 | 18 | 23, catalogJson = CATALOG_JSON) {
+      const adapter = createMockAdapter();
+      Object.defineProperty(adapter, 'draftVersion', { value: draft });
+      const player = new MoqtPlayer({ ...createConfig(adapter), ...extra });
+      const loadPromise = player.load();
+      await resolveConnect(adapter);
+      await loadPromise;
+      const catalogReqId = await (adapter.subscribe as any).mock.results[0]?.value;
+      ackCatalog(adapter);
+      adapter._triggerObject(0n, { publisherPriority: 128, kind: 'data', trackAlias: catalogReqId,
+        groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(catalogJson) } as MoqtObject);
+      return (adapter.subscribe as any).mock.calls.slice(1).map((c: unknown[]) => c[2]);
+    }
+
+    it('passes subgroupDeliveryTimeoutMs on draft 18 and later, beside deliveryTimeoutMs (d18 §10.2.3)', async () => {
+      for (const draft of [18, 23] as const) {
+        const media = await mediaSubscribeOptions({ deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 }, draft);
+        expect(media.length, `draft ${draft}`).toBeGreaterThan(0);
+        for (const options of media) {
+          expect(options.subgroupDeliveryTimeout, `draft ${draft}`).toEqual(varint(2500n));
+          expect(options.deliveryTimeout, `draft ${draft}`).toEqual(varint(3000n));
+        }
+      }
+    });
+
+    it('omits subgroupDeliveryTimeoutMs on draft 16, which does not define it', async () => {
+      const media = await mediaSubscribeOptions({ subgroupDeliveryTimeoutMs: 2500 }, 16);
+      expect(media.length).toBeGreaterThan(0);
+      for (const options of media) {
+        expect(options?.subgroupDeliveryTimeout).toBeUndefined();
+      }
+    });
+
+    it('a configured delivery timeout keeps the default media filter (live: NextGroupStart)', async () => {
+      for (const options of await mediaSubscribeOptions({ deliveryTimeoutMs: 3000 }, 23)) {
+        expect(options.subscriptionFilter).toEqual({ type: 'NextGroupStart' });
+        expect(options.deliveryTimeout).toEqual(varint(3000n));
+      }
+    });
+
+    it('a configured delivery timeout keeps the default VOD filter (AbsoluteStart {0,0})', async () => {
+      const vod = JSON.stringify({ version: 1, tracks: [
+        { name: 'video', packaging: 'loc', isLive: false, trackDuration: 10_000, role: 'video', renderGroup: 1,
+          codec: 'avc1.42c01f', width: 640, height: 360 },
+        { name: 'audio', packaging: 'loc', isLive: false, trackDuration: 10_000, role: 'audio', renderGroup: 1,
+          codec: 'mp4a.40.2', samplerate: 48_000, channelConfig: '2' },
+      ] });
+      const media = await mediaSubscribeOptions({ deliveryTimeoutMs: 3000 }, 16, vod);
+      expect(media.length).toBeGreaterThan(0);
+      for (const options of media) {
+        expect(options.subscriptionFilter.type).toBe('AbsoluteStart');
+        expect(BigInt(options.subscriptionFilter.startGroup)).toBe(0n);
+        expect(options.deliveryTimeout).toEqual(varint(3000n));
+      }
+    });
+
     it('passes deliveryTimeoutMs to adapter.subscribe as options (§9.2.2.2)', async () => {
       // §9.2.2.2: "The DELIVERY TIMEOUT parameter [...] MAY appear in a
       // [...] SUBSCRIBE [...] message. It is the duration in milliseconds"
@@ -3462,6 +3562,25 @@ describe('MoqtPlayer', () => {
         return { player, renderer };
       }
 
+      it.each(['excluded', 'duplicate', 'paused'])('ignores %s LOC completion without an admitted episode', async kind => {
+        const { player, renderer } = await playerWithRenderer(createMockAdapter());
+        const recovered = vi.fn();
+        player.on('stall_recovered', recovered);
+        try {
+          // The catalog double leaves startup pending. Exercise pause from playing.
+          (player as unknown as { stateMachine: { transition(state: 'playing'): void } }).stateMachine.transition('playing');
+          // Model an ending delivery at detection only.
+          if (kind === 'excluded') vi.spyOn(player as unknown as { videoDeliveryEnding(): boolean }, 'videoDeliveryEnding').mockReturnValueOnce(true);
+          delete renderer.cancelStallEpisode;
+          renderer.onStall(600);
+          if (kind === 'paused') player.pause();
+          if (kind === 'duplicate') renderer.onStallRecovered(700);
+          renderer.onStallRecovered(800);
+          expect(recovered).toHaveBeenCalledTimes(kind === 'duplicate' ? 1 : 0);
+          expect(player.stats.totalStallDurationMs).toBe(kind === 'duplicate' ? 700 : 0);
+        } finally { await player.destroy(); }
+      });
+
       it('publishes detection and completion, and totals only the completion', async () => {
         const adapter = createMockAdapter();
         const { player, renderer } = await playerWithRenderer(adapter);
@@ -3512,14 +3631,14 @@ describe('MoqtPlayer', () => {
         expect(internal.absorbLateAudio(-200_000, late, internal.audioPipeline, internal.syncController)).toBe(true);
         expect(slip).toHaveBeenCalledWith(700_000);
         expect(renderer.flush).toHaveBeenCalledOnce();
-        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 7250);
+        expect(player.stats.totalStallDurationMs).toBe(0);
         renderer.onStallRecovered(8000);
         expect(recovered).toEqual(episode === 'ignored' ? [] : [8000]);
-        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 7250);
+        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 8000);
         await player.destroy();
       });
 
-      it.each(['jump', 'slip', 'pause', 'recovery'] as const)('totals a stall ended by %s without changing output or events', async (ending) => {
+      it.each(['jump', 'slip', 'pause', 'recovery'] as const)('credits only genuine stall recovery across %s', async (ending) => {
         const adapter = createMockAdapter();
         const { player, renderer } = await playerWithRenderer(adapter);
         // Model the live edge while exercising the real jump and dispatcher.
@@ -3531,13 +3650,13 @@ describe('MoqtPlayer', () => {
           playbackIntent: boolean;
           stateMachine: { transition(state: 'playing'): void };
           _selection: { video: unknown };
-          livePlaybackRecord(): { newest: Map<string, number>; since: number | null };
+          livePlaybackRecord(): { newest: Map<string, bigint>; since: number | null };
           syncController: { hasReference: boolean; computeAudioRenderTime(): { offsetUs: number }; advanceReference(byUs: number): void; slipReference(byUs: number): void };
           commandDispatcher: { dispatch(command: unknown): void };
         };
         internal.stateMachine.transition('playing');
         internal._selection = { ...internal._selection, video: { name: 'video' } };
-        const record = { newest: new Map([['video', 10_000_000], ['audio', 10_000_000]]), since: 0 };
+        const record = { newest: new Map([['video', 10_000_000n], ['audio', 10_000_000n]]), since: 0 };
         vi.spyOn(internal, 'livePlaybackRecord').mockReturnValue(record);
         vi.spyOn(internal.syncController, 'hasReference', 'get').mockReturnValue(true);
         vi.spyOn(internal.syncController, 'computeAudioRenderTime').mockReturnValue({ offsetUs: 5_000_000 });
@@ -3572,20 +3691,27 @@ describe('MoqtPlayer', () => {
         expect(events).toEqual([...detectionEvents, ...(ending === 'jump'
           ? [{ type: 'recovery_action', action: { type: 'jump_to_live', trigger: 'latency', byMs: 4500 } }]
           : ending === 'recovery' ? [{ type: 'stall_recovered', durationMs: 7250 }] : [])]);
-        expect(dispatch.mock.calls).toEqual(ending === 'jump'
-          ? [[{ type: 'reset', mediaType: 'audio', reason: 'live latency jump' }]]
-          : ending === 'slip' ? [[{ type: 'reset', mediaType: 'audio', reason: 'sustained late audio' }]] : []);
+        const reason = ending === 'jump' ? 'live latency jump' : 'sustained late audio';
+        expect(dispatch.mock.calls).toEqual(ending === 'jump' || ending === 'slip' ? [
+          [{ type: 'reset', mediaType: 'video', reason }, { preserveDecoder: true }],
+          [{ type: 'reset', mediaType: 'audio', reason }],
+        ] : []);
         expect(advance.mock.calls).toEqual(ending === 'jump' ? [[4_500_000]] : []);
         expect(slip.mock.calls).toEqual(ending === 'slip' ? [[700_000]] : []);
         expect(renderer.flush).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
-        expect(renderer.cancelStallEpisode).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
+        expect(renderer.cancelStallEpisode).toHaveBeenCalledTimes(ending === 'pause' ? 1 : 0);
         expect(player.stats.recoveryActionCount).toBe(ending === 'jump' ? 2 : 1);
         expect(player.stats.stallCount).toBe(1);
-        expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
+        expect(player.stats.totalStallDurationMs).toBe(ending === 'recovery' ? 7250 : 0);
         // Another catch-up cannot count a recovered or cancelled episode again.
         clockTime = 14_000_000;
         internal.checkLiveJump();
-        expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
+        expect(player.stats.totalStallDurationMs).toBe(ending === 'recovery' ? 7250 : 0);
+        if (ending === 'jump' || ending === 'slip') {
+          renderer.onStallRecovered(13_250);
+          expect(events.at(-1)).toEqual({ type: 'stall_recovered', durationMs: 13_250 });
+          expect(player.stats.totalStallDurationMs).toBe(13_250);
+        }
         await player.destroy();
       });
 
@@ -5076,7 +5202,7 @@ describe('MoqtPlayer', () => {
       expect(errors[0].error.severity).toBe('fatal');
     });
 
-    it('maps MoqtConnectionError errorSource "control" to CONTROL_STREAM_LOST code', async () => {
+    it.each([true, false])('maps control error fatality %s to its connection code', async isFatal => {
       const adapter = createMockAdapter();
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
@@ -5087,10 +5213,10 @@ describe('MoqtPlayer', () => {
       player.on('error', (e) => errors.push(e));
 
       adapter._triggerError(new MoqtConnectionError('control stream error', {
-        errorSource: 'control',
+        errorSource: 'control', isFatal,
       }));
 
-      expect(errors[0].error.code).toBe(0x1000); // CONTROL_STREAM_LOST
+      expect(errors[0].error.code).toBe(isFatal ? 0x1000 : 0x1006);
     });
 
     it('maps MoqtConnectionError errorSource "data" to DATA_STREAM_RESET code', async () => {
@@ -6745,6 +6871,26 @@ describe('MoqtPlayer', () => {
       expect(audioOpts?.subscriptionFilter?.type).toBe('NextGroupStart');
 
       await player.destroy();
+    });
+
+    it('knownTracks: a configured delivery timeout keeps NextGroupStart and the startup join', async () => {
+      const joins: unknown[] = [];
+      for (const extra of [{}, { deliveryTimeoutMs: 3000 }]) {
+        const adapter = createMockAdapter();
+        const player = new MoqtPlayer({ ...createConfig(adapter), knownTracks: KNOWN_TRACKS, ...extra });
+        const loadPromise = player.load();
+        await resolveConnect(adapter);
+        await loadPromise;
+        for (const call of (adapter.subscribe as any).mock.calls.slice(1)) {
+          expect(call[2]?.subscriptionFilter?.type).toBe('NextGroupStart');
+          if ('deliveryTimeoutMs' in extra) expect(call[2].deliveryTimeout).toEqual(varint(3000n));
+        }
+        joins.push((player as any).startupJoin);
+        await player.destroy();
+      }
+      // The startup join depends on the NextGroupStart filter; a timeout must not change it.
+      expect(joins[0]).toBeTruthy();
+      expect(joins[1]).toBeTruthy();
     });
 
     it('knownTracks: pipelines created during load() before catalog', async () => {
@@ -8628,6 +8774,58 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
+    it('seekableStart is undefined without timeline entries, and the oldest entry once they arrive', async () => {
+      const adapter = createMockAdapter();
+      const player = await loadVodPlayer(adapter);
+      await sendVodCatalog(adapter, VOD_CATALOG_FULL_COVERAGE_JSON);
+      expect(player.seekableStart).toBeUndefined();
+      const timelineReqId = await (adapter.subscribe as any).mock.results[3]?.value;
+      adapter._triggerObject(10n, { publisherPriority: 128,
+        kind: 'data', trackAlias: timelineReqId, groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(TIMELINE_PAYLOAD),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 10));
+      expect(player.seekableStart).toBe(0);
+      await player.destroy();
+    });
+
+    it('seekableStart is the oldest timeline entry once loaded', async () => {
+      const adapter = createMockAdapter();
+      const player = await loadVodPlayer(adapter);
+      await sendVodCatalog(adapter, VOD_CATALOG_FULL_COVERAGE_JSON);
+      const timelineReqId = await (adapter.subscribe as any).mock.results[3]?.value;
+      adapter._triggerObject(10n, { publisherPriority: 128,
+        kind: 'data', trackAlias: timelineReqId, groupId: varint(1), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(JSON.stringify([[4000, [2, 0], 0], [2000, [1, 0], 0], [6000, [3, 0], 0]])),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 10));
+      expect(player.seekableStart).toBe(2000);
+      await player.destroy();
+    });
+
+    it('seekableStart is undefined whenever seekable is false, and defined once a catalog update makes it true', async () => {
+      const adapter = createMockAdapter();
+      const player = await loadVodPlayer(adapter);
+      await sendVodCatalog(adapter);                                 // depends: ['video'] only, audio selected
+      const timelineReqId = await (adapter.subscribe as any).mock.results[3]?.value;
+      adapter._triggerObject(10n, { publisherPriority: 128,
+        kind: 'data', trackAlias: timelineReqId, groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(TIMELINE_PAYLOAD),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 10));
+      expect(player.seekable).toBe(false);
+      expect(player.seekableStart).toBeUndefined();
+      const catalogReqId = await (adapter.subscribe as any).mock.results[0]?.value;
+      adapter._triggerObject(0n, { publisherPriority: 128,
+        kind: 'data', trackAlias: catalogReqId, groupId: varint(1), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(VOD_CATALOG_FULL_COVERAGE_JSON),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 10));
+      expect(player.seekable).toBe(true);
+      expect(player.seekableStart).toBe(0);
+      await player.destroy();
+    });
+
     // ── seek() tests (§9.2.2.5 — REQUEST_UPDATE with SUBSCRIPTION_FILTER) ──
 
     // The three REQUEST_UPDATE / pipeline.reset seek mechanism cases that lived here are retired: seeking is
@@ -8742,8 +8940,9 @@ describe('MoqtPlayer', () => {
     });
 
     /** Helper: load player with multi-track catalog. */
-    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>) {
-      const player = new MoqtPlayer(createConfig(adapter));
+    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>, catalog = MULTITRACK_CATALOG_JSON,
+      extra: Partial<MoqtPlayerConfig> = {}) {
+      const player = new MoqtPlayer({ ...createConfig(adapter), ...extra });
       const loadPromise = player.load();
       await resolveConnect(adapter);
       await loadPromise;
@@ -8756,7 +8955,7 @@ describe('MoqtPlayer', () => {
         groupId: varint(0),
         subgroupId: varint(0),
         objectId: varint(0),
-        payload: new TextEncoder().encode(MULTITRACK_CATALOG_JSON),
+        payload: new TextEncoder().encode(catalog),
       } as MoqtObject);
 
       await new Promise(r => setTimeout(r, 0));
@@ -8767,6 +8966,41 @@ describe('MoqtPlayer', () => {
       const adapter = createMockAdapter();
       const player = await loadMultitrack(adapter);
       expect(typeof player.selectVideoTrack).toBe('function');
+      await player.destroy();
+    });
+
+    it('a video switch carries the configured delivery timeouts (d18 §10.2.3, §10.2.4)', async () => {
+      const adapter = createMockAdapter();
+      Object.defineProperty(adapter, 'draftVersion', { value: 23 });
+      const player = await loadMultitrack(adapter, MULTITRACK_CATALOG_JSON, { deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 });
+      // Playing group 7: the switch sets its own start at the next group, the
+      // path that builds its options apart from buildSubscribeOptions.
+      Object.defineProperty((player as any).videoPipeline, 'currentGroupId', { get: () => 7n, configurable: true });
+      const before = (adapter.subscribe as any).mock.calls.length;
+      await player.selectVideoTrack('video-2');
+      const switchCall = (adapter.subscribe as any).mock.calls.slice(before)
+        .find((c: unknown[]) => new TextDecoder().decode(c[1] as Uint8Array) === 'video-2');
+      expect(switchCall).toBeDefined();
+      expect(switchCall[2].subscriptionFilter).toEqual({ type: 'AbsoluteStart', startGroup: varint(8n), startObject: varint(0n) });
+      expect(switchCall[2].deliveryTimeout).toEqual(varint(3000n));
+      expect(switchCall[2].subgroupDeliveryTimeout).toEqual(varint(2500n));
+      await player.destroy();
+    });
+
+    it('a video switch with no start group keeps the default filter and the delivery timeouts', async () => {
+      const adapter = createMockAdapter();
+      Object.defineProperty(adapter, 'draftVersion', { value: 23 });
+      const player = await loadMultitrack(adapter, MULTITRACK_CATALOG_JSON, { deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 });
+      // No group played yet: the switch takes the configured options over the default filter.
+      Object.defineProperty((player as any).videoPipeline, 'currentGroupId', { get: () => -1n, configurable: true });
+      const before = (adapter.subscribe as any).mock.calls.length;
+      await player.selectVideoTrack('video-2');
+      const switchCall = (adapter.subscribe as any).mock.calls.slice(before)
+        .find((c: unknown[]) => new TextDecoder().decode(c[1] as Uint8Array) === 'video-2');
+      expect(switchCall).toBeDefined();
+      expect(switchCall[2].subscriptionFilter).toEqual({ type: 'NextGroupStart' });
+      expect(switchCall[2].deliveryTimeout).toEqual(varint(3000n));
+      expect(switchCall[2].subgroupDeliveryTimeout).toEqual(varint(2500n));
       await player.destroy();
     });
 
@@ -8927,6 +9161,39 @@ describe('MoqtPlayer', () => {
       expect(switchedFn).not.toHaveBeenCalled();
 
       await player.destroy();
+    });
+
+    it.each([
+      {
+        packaging: 'x-custom',
+        locmafVersion: undefined,
+        message: 'unsupported packaging "x-custom" (MSF-00 §5.1.12; MSF-01/02 §5.2.4)',
+      },
+      {
+        packaging: 'locmaf',
+        locmafVersion: '0.4',
+        message: 'LOCMAF 0.4 requires a packagingMetadata version key (LOCMAF §5)',
+      },
+      {
+        packaging: 'locmaf',
+        locmafVersion: '99.0',
+        message: 'unsupported LOCMAF version "99.0" (LOCMAF §5)',
+      },
+    ])('selectVideoTrack() reports the unsupported $packaging reason', async ({ packaging, locmafVersion, message }) => {
+      // Exercise public selection with a parsed catalog and the transport double.
+      const catalog = JSON.parse(MULTITRACK_CATALOG_JSON);
+      catalog.tracks.push({ ...catalog.tracks[0], name: 'unsupported', packaging, locmafVersion });
+      const adapter = createMockAdapter();
+      const player = await loadMultitrack(adapter, JSON.stringify(catalog));
+      try {
+        const subscriptions = adapter.subscribe.mock.calls.length;
+        await expect(player.selectVideoTrack('unsupported')).rejects.toThrow(
+          `Cannot switch to "unsupported": ${message}`,
+        );
+        expect(adapter.subscribe.mock.calls).toHaveLength(subscriptions);
+      } finally {
+        await player.destroy();
+      }
     });
 
     it('selectVideoTrack() throws for unknown track name', async () => {
@@ -10810,10 +11077,10 @@ describe('MoqtPlayer', () => {
       // Populate a 3-track ladder
       qc.selectInitialTracks({
         tracks: [
-          { name: 'v0', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
-          { name: 'v1', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
-          { name: 'v2', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
-          { name: 'v3', role: 'video', altGroup: 1, codec: 'avc1.64000d', bitrate: 250_000 },
+          { name: 'v0', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
+          { name: 'v1', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
+          { name: 'v2', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
+          { name: 'v3', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64000d', bitrate: 250_000 },
         ],
       } as any, {});
 
@@ -10886,9 +11153,9 @@ describe('MoqtPlayer', () => {
       });
       qc.selectInitialTracks({
         tracks: [
-          { name: 'v0', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
-          { name: 'v1', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
-          { name: 'v2', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
+          { name: 'v0', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
+          { name: 'v1', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
+          { name: 'v2', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
         ],
       } as any, {});
 
@@ -10918,8 +11185,8 @@ describe('MoqtPlayer', () => {
       });
       qc.selectInitialTracks({
         tracks: [
-          { name: 'v0', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
-          { name: 'v1', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
+          { name: 'v0', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
+          { name: 'v1', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
         ],
       } as any, {});
 
@@ -12009,7 +12276,7 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     await player.destroy();
   });
 
-  it('a degraded candidate error does not abort the migration', async () => {
+  it.each(['data', 'control'] as const)('a degraded %s candidate error does not abort the migration', async errorSource => {
     const a1 = createMockAdapter();
     a1.draftVersion = 16;
     const player = new MoqtPlayer(createConfig(a1));
@@ -12025,18 +12292,20 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     await vi.waitFor(() => expect(a2.subscribe).toHaveBeenCalled());
 
     const errorFn = vi.fn();
-    player.on('session_error', errorFn);
+    player.on('error', errorFn);
 
     // A degraded (data-stream) error on the candidate — e.g. a subgroup reset —
     // must NOT abort the migration, but IS relevant to the session about to become
     // current, so it is STAGED (not emitted yet).
-    a2._triggerError(new MoqtConnectionError('subgroup reset during establishment', { errorSource: 'data' }));
+    a2._triggerError(new MoqtConnectionError('subgroup reset during establishment', { errorSource, isFatal: false }));
     expect(errorFn).not.toHaveBeenCalled(); // deferred, not emitted during establishment
 
     await completeHeldReplacement(a2, sub, 7n);
     await expect(m).resolves.toBeUndefined();
     expect((player as unknown as { connection: unknown }).connection).toBe(a2);
-    expect(errorFn).toHaveBeenCalled(); // the staged diagnostic emits AFTER commit
+    expect(errorFn).toHaveBeenCalledWith(expect.objectContaining({ error: expect.objectContaining({
+      severity: 'degraded', code: errorSource === 'control' ? 0x1006 : 0x1001,
+    }) }));
     await player.destroy();
   });
 
@@ -12176,6 +12445,49 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     expect(a2.onObject).toBeDefined();
     const pending = (player as unknown as { pendingObjectsByAlias: Map<bigint, unknown[]> }).pendingObjectsByAlias;
     expect(pending.has(999n)).toBe(false); // never re-buffered for the closed session
+    await player.destroy();
+  });
+
+  it('a request failure during committed drain preserves migration', async () => {
+    const a1 = createMockAdapter();
+    a1.draftVersion = 16;
+    const player = new MoqtPlayer(createConfig(a1));
+    const loadPromise = player.load();
+    await resolveConnect(a1);
+    await loadPromise;
+
+    const a2 = createMockAdapter();
+    a2.draftVersion = 18;
+    a2.close = vi.fn(async () => {});
+    const sub = holdSubscribe(a2);
+    const m = player.migrate(a2 as unknown as MoqtConnection);
+    await resolveConnect(a2);
+    await vi.waitFor(() => expect(a2.subscribe).toHaveBeenCalled());
+
+    const errors: Array<{ severity: string; code: number }> = [];
+    player.on('error', event => errors.push(event.error));
+    const migrated = vi.fn();
+    player.on('session_migrated', migrated);
+
+    const mgr = mgrOf(player) as unknown as { registerTrack: (a: bigint, n: string, t: string) => void; routeObject: (...a: unknown[]) => unknown };
+    // Staged on the alias the REPLACEMENT binds for video (its catalog is 7,
+    // video 8): adoption installs the prepared registrations and drops the
+    // retired session's, so an old-session alias would no longer route.
+    const obj = (alias: bigint): MoqtObject => ({ publisherPriority: 128,
+      kind: 'data', trackAlias: varint(alias),
+      groupId: varint(1), subgroupId: varint(0), objectId: varint(0),
+      extensions: new Uint8Array(0), payload: new Uint8Array([0x00]),
+    } as MoqtObject);
+    a2.onObject?.(9n, obj(8n));
+    a2.onObject?.(10n, obj(8n));
+    let routeCalls = 0;
+    vi.spyOn(mgr, 'routeObject').mockImplementation(() => { routeCalls++; a2._triggerError(new MoqtConnectionError('request reset during drain', { errorSource: 'control', isFatal: false })); });
+
+    await completeHeldReplacement(a2, sub, 7n);
+    await expect(m).resolves.toBeUndefined();
+    expect(migrated).toHaveBeenCalledOnce();
+    expect(routeCalls).toBe(2);
+    expect(errors).toContainEqual(expect.objectContaining({ severity: 'degraded', code: 0x1006 }));
     await player.destroy();
   });
 
@@ -12564,6 +12876,88 @@ describe('MSE gap-jump escalation and wiring', () => {
     await player.destroy();
   });
 
+  it('counts each performed playhead watchdog action once with its public fields', async () => {
+    const { player, mockMs } = await cmafPlayer();
+    const events: unknown[] = [];
+    player.on('recovery_action', e => events.push(e));
+    try {
+      expect(typeof mockMs.onPlayheadRecovery).toBe('function');
+      expect(mockMs.onWedge).toBeUndefined(); // concrete adapter diagnostic belongs to its caller
+      const actions = [
+        { rung: 1, method: 'nudge' }, { rung: 1, method: 'seek' },
+        { rung: 2, method: 'pulse' }, { rung: 3, method: 'seek' },
+      ];
+      for (const [index, action] of actions.entries()) {
+        mockMs.onPlayheadRecovery(action);
+        expect(player.stats.recoveryActionCount).toBe(index + 1);
+        expect(events[index]).toEqual({ type: 'recovery_action', action: { type: 'playhead_recovery', ...action } });
+      }
+      mockMs.onGapJump({ from: 1, to: 2, holeSec: 1, waitedMs: 2000, bufferedRanges: '' });
+      expect(player.stats.recoveryActionCount).toBe(actions.length);
+      expect(events).toHaveLength(actions.length);
+      expect(player.stats.gapJumpCount).toBe(1);
+    } finally { await player.destroy(); }
+  });
+
+  describe('MSE stall downshift recovery accounting', () => {
+    it.each(['resolved', 'rejected'] as const)('counts each issued downshift once when %s', async (outcome) => {
+      const { player, mockMs } = await cmafPlayer();
+      const internal = player as any;
+      internal.qualityController = { peekLowerVideoQuality: vi.fn(() => ({ name: 'lower' })) };
+      internal.bufferAbrController = {};
+      const select = vi.spyOn(player, 'selectVideoTrack').mockImplementation(() =>
+        outcome === 'rejected' ? Promise.reject(new Error('switch failed')) : Promise.resolve());
+      const events: unknown[] = [];
+      player.on('recovery_action', e => events.push(e));
+      try {
+        for (let issued = 1; issued <= 2; issued++) {
+          mockMs.onStall(300);
+          await Promise.resolve(); // rejection handling must not undo issued-action accounting
+          expect(select).toHaveBeenCalledTimes(issued);
+          expect(select).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'lower' }), 'recovery', 'downshift');
+          expect(player.stats.recoveryActionCount).toBe(issued);
+          expect(events).toEqual(Array.from({ length: issued }, () => ({
+            type: 'recovery_action', action: { type: 'reduce_quality', reason: 'stall' },
+          })));
+        }
+      } finally {
+        await player.destroy();
+      }
+    });
+
+    it.each(['no lower track', 'pending switch', 'switch in progress', 'startup pending',
+      'seek preparing', 'media selection', 'ownership lost', 'media-gap'] as const)(
+      'does not count or issue a downshift: %s', async (guard) => {
+        const { player, mockMs } = await cmafPlayer();
+        const internal = player as any;
+        const peek = vi.fn(() => guard === 'no lower track' ? null : { name: 'lower' });
+        internal.qualityController = { peekLowerVideoQuality: peek };
+        internal.bufferAbrController = {};
+        const select = vi.spyOn(player, 'selectVideoTrack').mockResolvedValue(undefined);
+        const events: unknown[] = [];
+        player.on('recovery_action', e => events.push(e));
+        if (guard === 'pending switch') internal.pendingVideoSwitch = {};
+        if (guard === 'switch in progress') internal.switchInProgress = true;
+        if (guard === 'startup pending') mockMs.isStartupPending = () => true;
+        if (guard === 'seek preparing') internal.preparingMseSeek = {};
+        if (guard === 'media selection') internal.mediaSelection = {};
+        if (guard === 'ownership lost') vi.spyOn(internal, 'mediaRecoveryOwnsConnection').mockReturnValue(false);
+        try {
+          mockMs.onStall(300, guard === 'media-gap' ? 'media-gap' : undefined);
+          expect(select).not.toHaveBeenCalled();
+          expect(player.stats.recoveryActionCount).toBe(0);
+          expect(events).toEqual([]);
+          expect(peek).toHaveBeenCalledTimes(guard === 'no lower track' || guard === 'ownership lost' ? 1 : 0);
+        } finally {
+          internal.pendingVideoSwitch = null;
+          internal.switchInProgress = false;
+          internal.preparingMseSeek = null;
+          internal.mediaSelection = null;
+          await player.destroy();
+        }
+      });
+  });
+
   it('media-gap stalls are counted but exempt from the ABR emergency downshift', async () => {
     const { player, mockMs } = await cmafPlayer();
     const peek = vi.fn(() => null);
@@ -12613,7 +13007,7 @@ describe('MSE gap-jump escalation and wiring', () => {
     const cancel = vi.fn();
     (mockMs as any).cancelStallEpisode = cancel;
     player.play();
-    (player as any).timelineState = { entries: [] };   // seek will reject
+    (player as any).roleTimeline.video = { state: { entries: [] } };   // seek will reject
 
     mockMs.onStall(250);
     await expect(player.seek(1_000)).rejects.toThrow(/timeline/);

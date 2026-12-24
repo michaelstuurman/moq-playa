@@ -93,9 +93,9 @@ pnpm --filter @moqt/example-node-publisher publish-fixture --loop --catalog-form
 ```
 
 `--packaging locmaf` (alias `--locmaf`) sends every media chunk as a **LOCMAF**
-Object (draft-einarsson-moq-locmaf-01) instead of raw CMAF: same groups and object
+Object (draft-einarsson-moq-locmaf-02) instead of raw CMAF: same groups and object
 IDs, a full header on each group's first object, deltas after it, and the catalog
-signals `packaging: "locmaf"` with `locmafVersion: "0.3"`. All objects in a
+signals `packaging: "locmaf"` with `packagingMetadata: "version=0.4"`. All objects in a
 LOCMAF group share subgroup zero and one ordered stream, followed by FIN
 (LOCMAF section 3). This differs from CMAF's one-stream-per-object mapping.
 LOCMAF defaults to the CMSF-01 catalog with root `initDataList` and per-track
@@ -131,6 +131,59 @@ http://localhost:5173/player/?url=https://test.moqrelay.net:4433/moq-relay&ns=<n
 - Optional, non-test diagnostics: `curl http://test.moqrelay.net/api/status` (or
   `/`). **No test or CI lane depends on this public host**, and its availability is
   best-effort.
+
+## 3c. Media timeline and per-chunk groups (live seek)
+
+`--timeline` publishes a media timeline track named `timeline` (MSF section 7), so
+Playa can seek back within a live stream. The catalog lists it with
+`packaging: "mediatimeline"`, `mimeType: "application/json"` and `depends` on the
+video tracks. Each Object of the first video track gets one timeline Object at the
+same Location, carrying every entry `[ptsMs, [group, object], wallclockMs]` within the
+window of the newest one, so the first Object of any group is independent. `ptsMs`
+is the first sample's presentation time, rounded for an MSF-00 catalog and floored
+for CMSF-01 (MSF-01 section 7.1.1). The fixture's encoding time is unknown,
+so `wallclockMs` is zero.
+
+`--timeline-window-ms N` implies `--timeline` and sets the publisher's snapshot
+horizon for late joiners (default 60000 ms). Each snapshot includes entries up
+to and including N ms behind the newest PTS. Existing viewers retain entries
+they already received, so they may try to seek beyond the relay's cache.
+
+`--group-per-chunk` sends each chunk as its own group (Object 0 with END_OF_GROUP).
+Iteration `i`, chunk `k` uses group `(startLoop + i) × chunks + k`. Each chunk
+must start with a sync sample. A viewer can then join at the next chunk
+instead of waiting for the next fixture loop.
+
+Both modes require `--pace-media` and CMAF packaging. All indexed video tracks
+must have identical first-sample presentation times for corresponding chunks
+and equal loop spans. The timeline covers video only, so keep just `video-360`
+for this seek demo.
+
+**Use a fresh namespace for each run.** Set `manifest.namespace` to a new tuple
+such as `["demo","run1"]`, set the relay's `DEMO_NAMESPACE=demo/run1` and use
+`ns=demo/run1` in the viewer URL in section 4. Change all three together.
+Restarting the relay or setting `--start-loop N` past the last loop with unchanged
+chunking is only a local cache workaround. Restarting clears cached duplicates.
+Advancing the loop moves media and timeline Group IDs forward, but the catalog
+still starts at Group 0. Reusing a Location with different bytes can cause the
+relay to retire the track as malformed.
+
+With exactly 1 s between entries, the 60000 ms inclusive span holds 61 entries.
+The relay below keeps up to 61 groups per track, each with one Object, within
+the 64-Object limit. At 800 kbit/s the video needs about 6.1 MB and 61 JSON
+snapshots at 4 KB each need about 244 KB on the separate timeline track.
+Each has a 16 MiB byte limit. Variable chunk sizes or timing can shorten
+coverage. The relay evicts whole groups when any limit is exceeded.
+
+```bash
+pnpm --filter @moqt/example-node-publisher prepare-fixture /path/to/source.mp4 fixtures/live-seek 120 1000
+node -e 'const fs = require("fs"), f = "examples/node-publisher/fixtures/live-seek/manifest.json", m = JSON.parse(fs.readFileSync(f));
+  m.namespace = ["demo", "run1"]; m.tracks = m.tracks.filter((t) => t.name === "video-360"); fs.writeFileSync(f, JSON.stringify(m, null, 2));'
+DEMO_NAMESPACE=demo/run1 RELAY_HISTORY_GROUPS=61 RELAY_HISTORY_OBJECTS=64 RELAY_HISTORY_BYTES=16777216 \
+  PORT=4433 pnpm --filter @moqt/example-node-relay relay-server                      # terminal 1
+pnpm --filter @moqt/example-node-publisher publish-fixture --loop --pace-media --timeline \
+  --timeline-window-ms 60000 --group-per-chunk https://127.0.0.1:4433/moq fixtures/live-seek
+```
 
 ## 4. Browser Playa playback
 

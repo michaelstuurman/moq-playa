@@ -116,8 +116,10 @@ player.play();
 
 ## Browser & Codec Support
 
-Browser playback requires WebTransport in a secure context. The selected media
-path also needs these APIs:
+Browser playback requires WebTransport in a secure context, and
+`Player.isSupported()` and `Player.checkSupport()` report this requirement.
+`MoqtPlayer.checkSupport()` also counts WebSocket, for integrators that supply
+their own `createTransport`. The selected media path also needs these APIs:
 
 | Path | Required browser APIs |
 |------|-----------------------|
@@ -183,13 +185,16 @@ await player.load();        // connect, subscribe to catalog, subscribe to track
 player.play();              // start rendering
 player.pause();             // pause rendering
 await player.seek(30_000);  // request a seek; see completion semantics below
+player.jumpToLive();        // live: move to the newest received media; false if nothing newer
 await player.destroy();     // tear down connection and clean up
 
 // State
 player.state          // 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | 'error'
-player.currentTime    // ms; sampled on access, including hidden/no-RAF reads
-player.duration       // known timeline duration in ms, otherwise undefined
-player.seekable       // current timeline covers the selected media identities
+player.currentTime    // ms; media timeline with entries, otherwise playback time
+player.duration       // ms; catalog duration or last timeline PTS (including live), else undefined
+player.isLive         // planned selection at ready, then adopted video or audio is live; undefined before catalog acceptance
+player.seekable       // each selected track's media timeline is loaded and covers it
+player.seekableStart  // ms; oldest timeline PTS every selected track can seek to, else undefined
 player.volume         // 0–1
 player.muted          // boolean
 player.levels         // available video quality levels
@@ -214,23 +219,62 @@ if (spanish?.id) await player.selectAudioTrack(spanish.id);
 player.setAudioTrack(index);     // compatibility wrapper; handles rejection
 
 // Events
-player.on('ready',          ({ levels, audioTracks }) => console.log(levels, audioTracks));
+player.on('ready',          ({ levels, audioTracks, isLive }) => console.log(levels, audioTracks, isLive)); // Planned selection at catalog acceptance.
 player.on('timeupdate',     ({ currentTime }) => console.log(currentTime));
 player.on('durationchange', ({ duration }) => console.log(duration));
+player.on('livechange',     ({ isLive }) => console.log(isLive)); // Changed catalog or adopted selection after ready; never after destroy.
+player.on('levelschange',   ({ levels }) => console.log(levels)); // Changed list contents after ready; never after destroy.
+player.on('audiotrackschange', ({ audioTracks }) => console.log(audioTracks)); // Changed list contents after ready; never after destroy.
 player.on('seeking',        ({ targetTime }) => console.log(targetTime));
 player.on('seeked',         ({ currentTime }) => console.log(currentTime));
 player.on('qualitychange',  ({ level, auto }) => console.log(level, auto));
 player.on('audiochange',    ({ track }) => console.log(track));
+// Final quality failures supplement existing error events; rejected calls and superseded attempts emit nothing.
+player.on('qualitychangefailed', ({ level, auto, message }) => console.warn(level, auto, message));
 player.on('audiochangefailed', ({ trackId, message }) => console.warn(trackId, message));
 player.on('programchange',  ({ program }) => console.log(program));
 player.on('viewchange',     ({ view }) => console.log(view));
 player.on('stall',          ({ durationMs }) => console.log(durationMs));
+player.on('unstall',        ({ durationMs }) => console.log(durationMs)); // Full outage from stall onset to recovery.
 player.on('error',          ({ severity, code, message }) => console.error(severity, code, message));
 player.on('statechange',    ({ state }) => console.log(state));
 ```
 
+Each `Level` includes optional `framerate` in catalog frames per second, absent when
+undeclared. Labels stay unchanged unless equal base labels have differing rates:
+then declared rates are appended without rounding (`1080p60`, `1080p29.97`).
+An undeclared rate stays unsuffixed; equal-rate duplicates remain equal, and labels
+are not identifiers. A change to `framerate` also triggers `levelschange`.
+
+`levelschange` and `audiotrackschange` report changed list contents after `ready`: an entry added, removed or moved, or a change to its identity or displayed fields (`index` follows position). A program or view selection can change the lists; a quality or audio switch that leaves the choices unchanged fires neither. The new list is already in `player.levels` or `player.audioTracks` when the event fires, and changes made during `ready` are reported after it. `levelsloaded` still fires once per catalog arrival.
+
 Register event listeners before `load()` to observe startup events. The lifecycle,
 state and event lines above illustrate separate API calls, not a playback script.
+
+With an applicable timeline, `currentTime` reports media time on both paths;
+`seek(ms)` uses that same axis. LOC holds its start or last value until mapping
+is available, even indefinitely for an empty or broken index. A mapped value can
+jump, including backwards, because clock origins differ.
+
+A catalog can give several tracks one media timeline or each track its own
+(MSF-02 §7). Each selected track uses the timeline that names it in `depends`;
+when more than one does, the one naming the fewest tracks, then the first in the
+catalog. `seek(ms)` finds the target in each selected track's own timeline and
+retrieves that track from its own Location, so video and audio need not share
+Group boundaries. Timelines of tracks played together are taken to count the same
+media time; the player does not verify it. `duration` and the mapped live
+`currentTime` follow the video track's timeline; without a selected video track,
+`duration` follows the audio track's.
+
+Without an applicable timeline, LOC video reports playback time: 1× elapsed
+eligible playing time after the first drawn frame, held during pause and detected
+stalls. Hidden reads return this estimate, not proof that frames drew. Audio-only
+LOC starts at `play()` for compatibility and does not detect audio startup
+buffering. CMAF uses element time. Output changes carry the accumulated value;
+seek-owned positions always win. Apps needing total elapsed playing time should
+keep their own clock. Custom renderers must call `onFirstFrame` on their first
+successful presentation; otherwise the video clock holds its start value.
+Indexed mapping additionally requires timestamp and presentation evidence.
 
 On the built-in MSE and frame paths, `seek()` resolves after admission of bounded
 historical retrieval, not after output lands. `currentTime` holds the admitted
@@ -242,7 +286,25 @@ output. LOC mapping is relative to the indexed sample; the MSF timestamp roundin
 limits nominal content precision to approximately 1 ms, not universal browser
 landing accuracy or capture-clock synchronization.
 
-`seekable` describes timeline coverage; custom outputs must also supply owned seek
+`seekable` reports whether a loaded media timeline covers each selected track.
+`seekableStart` is the earliest indexed media time in milliseconds where every
+track has an entry at or before the target. On MSF-02 streams with
+`accessibleWindowTime`, each such entry and its group's first indexed Object
+must still be inside the window. An expired target makes the `seek()` promise
+reject asynchronously with `RangeError` before retrieval.
+
+Without a common start, `seekableStart` is `undefined`. For example, selecting
+an uncovered audio track can make it `undefined`. If all entries expire,
+`seekable` can stay true. The primary timeline's `duration` may precede a
+secondary timeline's start. Only show a seek range when both bounds are
+defined and the start is at or before the end.
+
+Playa keeps received entries for the session. A seek to media the relay has
+evicted can fail with `SEEK_FAILED`. Late entries, a sliding window, track
+selection, catalog updates and reconnections can change `seekableStart`
+without a dedicated event. Read it again on `durationchange` and periodically.
+
+Custom outputs must also supply owned seek
 capabilities (`beginSeek` for MSE, `createFrameOutput` for frame playback). Unsupported
 capabilities or unproven mappings refuse the request. The legacy fallback for other
 output configurations updates subscription filters in place and emits `seeked`
@@ -250,6 +312,17 @@ optimistically, before output is proven. Historical frame quality selection is
 limited to paused, video-only draft-18/22 playback in the same declared alternate
 set, configuration, shape and common index; historical MSE quality requires matching
 codec and initialization. These limits do not expand ordinary live selection.
+
+`jumpToLive()` needs no timeline. While live playback is playing, MSE playback seeks
+to 2 s before the end of the newest buffered range, crossing a buffered hole if there
+is one, and LOC playback skips received backlog down to a 500 ms cushion when that
+moves it by at least the live buffer floor (the larger of the catalog's minimum and
+target buffers, 500 ms by default). It emits `seeking`, then `seeked` once the video element lands (at once for
+LOC, whose `currentTime` does not move). It returns `false`, with no other effect,
+while paused (resuming LOC already lands at live), when nothing newer is buffered or
+received, when a LOC jump would be shorter than that floor, during a seek or media
+switch, and for output that mixes MSE and LOC. Requested jumps do not increment
+`recoveryActionCount` or emit `recovery_action`; those describe automatic recovery.
 
 ### Options
 
@@ -297,8 +370,10 @@ view. `videoGroups` (`availableVideoGroups` on `MoqtPlayer`) lists the catalog's
 supported video groups. Multiple players can select different groups independently.
 `selectView(id, options)` prepares another view on the existing session;
 `selectProgram(id, options)` prepares the program's required video and audio
-together. Readback and change events move only after adoption. A refused or
-incomplete target leaves the old selection playing. `setQuality`/`selectVideoTrack`
+together. Readback and change events move only after adoption. A refusal
+before adoption leaves the old selection in place. Reconfiguration can discard
+queued audio or video and interrupt playback until a later random access point.
+Playback can fail if the source cannot be restored. `setQuality`/`selectVideoTrack`
 remain quality switches within a view, not cross-view timeline mappings:
 different sets need not share timestamps or Group IDs.
 
@@ -323,8 +398,9 @@ null until subsequent accepted media supplies evidence. Its opaque token expires
 when the source, configuration or timeline changes. An explicit map establishes
 placement, not a promise that independently published content is synchronized.
 LOC program/view changes require the running decoder configuration. Generic MSE
-changes require the running initialization and an explicit presentation map;
-unsupported changes fail before adoption. Logical A/V selection is joint, but
+selection requires an explicit presentation map for each changed output. With a
+capable adapter and browser, the player installs changed initializations before
+target media. Program audio must retain its codec string. Logical A/V selection is joint, but
 native decoder and device output is not an atomic splice.
 
 The player example offers program, view and audio menus from the catalog. These
@@ -369,9 +445,52 @@ an intervening program lacks that language. Exact track pins stay local to the
 program. `audioConstraints.lang` is an exact startup filter and does not override
 a later viewer choice.
 
+### Errors
+
+Each `error` event carries a `severity`, a numeric `code` and a `message`.
+`fatal` means playback cannot continue: `state` becomes `'error'`. `recoverable`
+covers the engine's transient and degraded errors: `state` does not change, and
+the player carries on or keeps trying. Some arrive before playback has started,
+such as `CATALOG_WAIT_TIMEOUT` while the catalog is still awaited. The
+severity belongs to each event, not to the code: some codes are fatal in one
+situation and recoverable in another.
+
+`@openmoq/playa` exports `PlayerErrorCode`, to compare `code` by name, and its
+`PlayerErrorCodeValue` type.
+
+`MoqtPlayer` and facade integrators now receive `CATALOG_LOAD_FAILED` (0x1205) instead of `LOAD_FAILED` (0x1301) when the catalog subscription cannot be sent, ends before a catalog arrives, or catalog retrieval overflows.
+
+| Code | Value | Meaning |
+|------|-------|---------|
+| `CONTROL_STREAM_LOST` | `0x1000` | The MOQT control stream was lost; the session is over |
+| `DATA_STREAM_RESET` | `0x1001` | The publisher reset a data stream |
+| `DATAGRAM_DECODE_ERROR` | `0x1002` | A datagram could not be decoded |
+| `CONNECTION_LOST` | `0x1003` | The WebTransport connection was lost |
+| `REQUEST_UPDATE_FAILED` | `0x1004` | A REQUEST_UPDATE that changes forward state could not be sent |
+| `MEDIA_STARVED` | `0x1005` | Media stopped arriving and every restart attempt failed |
+| `REQUEST_FAILED` | `0x1006` | One request failed; the session continues |
+| `VIDEO_DECODE_ERROR` | `0x1100` | The WebCodecs video decoder failed |
+| `AUDIO_DECODE_ERROR` | `0x1101` | The WebCodecs audio decoder failed |
+| `MEDIA_ELEMENT_WEDGED` | `0x1102` | The MSE video element stopped advancing and its recovery steps were exhausted |
+| `CODEC_UNSUPPORTED` | `0x1103` | MSE rejected a selected track's codec string |
+| `MEDIA_GAP_UNRECOVERABLE` | `0x1104` | A buffered gap could not be skipped, or playback did not resume after a skip |
+| `CATALOG_PARSE_ERROR` | `0x1200` | A catalog could not be parsed |
+| `CATALOG_DELTA_ERROR` | `0x1201` | A catalog delta update could not be applied |
+| `CMAF_INIT_INVALID` | `0x1202` | A selected CMAF track's codec string or inline init data is missing or invalid |
+| `CMAF_INIT_TIMEOUT` | `0x1203` | A CMAF track produced no init segment, or no frame rendered, before the bootstrap deadline |
+| `CATALOG_WAIT_TIMEOUT` | `0x1204` | The catalog has not arrived by the diagnostic deadline; the player keeps waiting |
+| `CATALOG_LOAD_FAILED` | `0x1205` | Catalog subscription send failed, the track ended before a catalog arrived, or retrieval overflowed; fatal |
+| `SEEK_FAILED` | `0x1300` | A seek failed |
+| `LOAD_FAILED` | `0x1301` | Startup could not subscribe to the media tracks (media subscriptions only) |
+| `SUBSCRIPTION_REFUSED` | `0x1302` | The relay refused a subscription |
+| `ALL_TRACKS_REFUSED` | `0x1303` | The relay refused every media track; nothing is playable |
+| `SELECTION_FAILED` | `0x1304` | An explicit selection, such as an audio track, could not be adopted |
+
 ---
 
 ## `@openmoq/player` MoqtPlayer API
+
+`playbackPositionMs` reports media timeline time on both output paths before and after a seek when mapped, and otherwise returns `null` for playback-time fallback.
 
 ```ts
 // Hooks run synchronously: return the intent to proceed, or null to cancel.
@@ -411,7 +530,7 @@ object; the higher-level `Player` instead emits `severity`, `code` and `message`
 | `knownTracks` | object | — | Pre-known codec metadata for TTFF optimization |
 | `catalog` | `{tracks}` | — | Inject catalog externally, skip catalog subscription |
 | `targetLatencyMs` | number | — | Live catch-up target |
-| `liveJumpThresholdMs` | number | 3000 | Live LOC jumps toward received media after 1 s of excess above this threshold; 0 disables |
+| `liveJumpThresholdMs` | number | 3000 | Live LOC jumps toward received media after 1 s of excess above this threshold; 0 disables; `jumpToLive()` works regardless |
 | `maxCatchUpRate` | number | 1.0 | Max playback rate for catch-up |
 | `authority` | string | — | CLIENT_SETUP AUTHORITY for tenant-routed relays (interop override; spec prohibits it over WebTransport) |
 | `warmStartCurrentGroup` | boolean | false | Join live LOC/CMAF/LOCMAF tracks mid-group via Joining FETCH on drafts 14/16/18, or a fill on drafts 22/23; non-fatal if refused |

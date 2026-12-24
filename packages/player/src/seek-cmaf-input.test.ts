@@ -52,6 +52,37 @@ describe('indexed CMAF seek preparation', () => {
     expect(prepared.ready).toBe(false);
   });
 
+  it('counts a frame that starts within the target millisecond, as a floored media timeline lists it', () => {
+    const context = parseLocmafTrackContext(buildInit({ trackId: 1, timescale: 90000, handler: 'vide' }));
+    // The frame starts at 4000.333 ms, which the media timeline lists as 4000.
+    const bytes = buildChunk({ trackId: 1, bmdt: 360030n, samples: [{ duration: 3000, size: 4, flags: SYNC_FLAGS }], mdat: new Uint8Array(4) });
+    const listed = seekChunkCoverage(bytes, context, 4000, false, true);
+    expect(listed.coversTarget).toBe(true);
+    expect(listed.coveredFromSeconds).toBeCloseTo(360030 / 90000, 9);
+    expect(seekChunkCoverage(bytes, context, 3999, false, true).coversTarget).toBe(false);
+    // Any other numeric target stays exact.
+    expect(seekChunkCoverage(bytes, context, 4000).coversTarget).toBe(false);
+    const inside = seekChunkCoverage(bytes, context, 4001, false, true);
+    expect(inside.coversTarget).toBe(true);
+    expect(inside).not.toHaveProperty('coveredFromSeconds');
+  });
+
+  it('rejects a sample starting exactly 1 ms after the target', () => {
+    const context = parseLocmafTrackContext(init);
+    expect(seekChunkCoverage(chunk(4001n), context, 4000, false, true).coversTarget).toBe(false);
+  });
+
+  it('prefers exact sample coverage even when a late sample appears first', () => {
+    const context = parseLocmafTrackContext(buildInit({ trackId: 1, timescale: 90000, handler: 'vide' }));
+    const bytes = buildChunk({ trackId: 1, bmdt: 360030n, samples: [
+      { duration: 3000, size: 4, flags: SYNC_FLAGS },
+      { duration: 3000, size: 4, flags: NON_SYNC_FLAGS, cto: -3060 },
+    ], mdat: new Uint8Array(8) });
+    const coverage = seekChunkCoverage(bytes, context, 4000, false, true);
+    expect(coverage.coversTarget).toBe(true);
+    expect(coverage).not.toHaveProperty('coveredFromSeconds');
+  });
+
   it('does not confuse decode-time coverage with actual presentation coverage', () => {
     const prepared = input();
     const bytes = chunk(6000n, SYNC_FLAGS, 2000, 1000);

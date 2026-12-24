@@ -8,7 +8,8 @@ class Node {
   parent: Node | null = null;
   className = ''; textContent = ''; title = ''; value = '';
   style: Record<string, string> = {};
-  classList = { toggle() {} };
+  hidden = false;
+  classList = { toggle: (name: string, on: boolean) => { if (name === 'hidden') this.hidden = on; } };
   onclick: (() => void) | null = null;
   constructor(readonly tag: string) {}
   append(...nodes: Node[]) { for (const n of nodes) { n.parent = this; this.children.push(n); } }
@@ -34,8 +35,9 @@ function setup() {
   const source = readFileSync(new URL('./panel.js', import.meta.url), 'utf8');
   // Execute the actual list-rendering portion, without booting ports or unrelated grid/chart rendering.
   const helper = source.match(/function renderList\([\s\S]*?\n}\n/)?.[0] ?? '';
+  const reconnect = source.match(/function canReconnect\([\s\S]*?\n}\n/)?.[0] ?? '';
   const render = source.slice(source.indexOf('function render() {'), source.indexOf('  // Long exact values')) + '}';
-  const paint: () => void = runInNewContext(`const listNodes = new Map(); ${helper}\n${render}\nrender`, state);
+  const paint: () => void = runInNewContext(`const listNodes = new Map(); ${reconnect} ${helper}\n${render}\nrender`, state);
   return { state, $, actions, paint };
 }
 
@@ -85,4 +87,96 @@ describe('clickable list rows', () => {
     row.onclick!();
     expect(t.actions).toEqual([{ kind: 'switch', sourceId: 'source', runId: 'new' }]);
   });
+});
+
+
+describe('origin search labels', () => {
+  const source = readFileSync(new URL('./panel.js', import.meta.url), 'utf8');
+  const rule = source.slice(source.indexOf('const ATTACH ='), source.indexOf('// ── Probe strip'));
+  const label = (outer: unknown, connected = true) => runInNewContext(`${rule}\nhostLabel()`, {
+    viewPort: connected ? {} : null, ownerLost: false, host: outer ? { outer } : null, denied: null, vm: null,
+  });
+  it('offers a pick after withdrawal only when the page still lists sources', () => {
+    const line = (sources: unknown[]) => runInNewContext(`${rule}\nhostLabel().line`, {
+      viewPort: {}, host: { outer: { stage: 'carrier' }, core: { phase: 'withdrawn', sources } }, denied: null, vm: { exposed: true },
+    });
+    expect(line([])).toContain('reconnect after starting a player or publisher');
+    expect(line([{}])).toContain('pick a source below');
+  });
+  const attach = { text: 'Attach to page', enabled: true, action: 'attach', live: false };
+  it('disables attachment and keeps a line while the origin is unknown', () => {
+    for (const outer of [null, { stage: 'idle', origin: null }, { stage: 'ready', origin: null, detail: 'the page navigated' }]) {
+      expect(label(outer)).toEqual({ text: 'Attaching…', enabled: false, action: null, live: false, line: 'looking for page origin…' });
+    }
+  });
+  it('keeps the settled origin and permission labels', () => {
+    for (const origin of ['http://example.test', 'https://example.test']) {
+      for (const granted of [null, true, false]) {
+        const line = granted === true ? `ready · ${origin} is granted · press Attach`
+          : granted === false ? `not attached · Attach asks Chrome for access to ${origin}` : `ready · ${origin}`;
+        expect(label({ stage: 'ready', origin, granted })).toEqual({ ...attach, line });
+      }
+    }
+    for (const stage of ['unsupported', 'unsupported-origin']) {
+      expect(label({ stage, origin: null, detail: 'unavailable' })).toEqual({ text: 'Attach unavailable', enabled: false, action: null, live: false, line: 'attach unavailable · unavailable' });
+    }
+    expect(label(null, false)).toEqual({ text: 'Exposure off', enabled: false, action: null, live: false, line: null });
+  });
+  it('keeps settled mismatch results and shows restarted discovery', () => {
+    expect(label({ stage: 'ready', origin: 'https://example.test', detail: 'the page navigated' }))
+      .toEqual({ ...attach, line: 'ready · https://example.test · the page navigated' });
+    expect(label({ stage: 'origin-mismatch', origin: 'https://example.test', detail: 'attach again' }))
+      .toEqual({ ...attach, line: 'not attached · attach again' });
+    expect(label({ stage: 'origin-mismatch', searching: true, origin: 'https://example.test', detail: 'discovery restarted' }))
+      .toEqual({ text: 'Attaching…', enabled: false, action: null, live: false, line: 'looking for page origin…' });
+  });
+});
+
+it('offers Reconnect with retained rows and rechecks the lease and mode on click', () => {
+  const { state, $, actions, paint } = setup();
+  const origin = 'https://example.test';
+  Object.assign(state.host, { outer: { origin, stage: 'carrier' } });
+  Object.assign(state.host.core, { phase: 'withdrawn', target: null });
+  const button = $('btnReconnect');
+  state.mode = 'attach';
+  paint();
+  expect($('emptyState').hidden).toBe(true);
+  expect(button.hidden).toBe(false);
+  button.onclick?.();
+  expect(actions).toEqual([{ kind: 'reconnect', origin }]);
+  state.host.core.sources = [{}];
+  button.onclick?.();
+  paint();
+  expect(button.hidden).toBe(true);
+  state.host.core.sources = [];
+  state.host.core.phase = 'discovered';
+  paint();
+  expect(button.hidden).toBe(false);
+  state.mode = 'probe';
+  button.onclick?.();
+  paint();
+  expect(button.hidden).toBe(true);
+  expect(actions).toHaveLength(1);
+});
+
+it.each([
+  ['origin search', { searching: true }, {}],
+  ['lost carrier', { stage: 'carrier-lost' }, {}],
+  ['attached phase', {}, { phase: 'attached' }],
+  ['existing target', {}, { target: {} }],
+] as const)('blocks Reconnect during %s even for a click before repaint', (_, outer, core) => {
+  const { state, $, actions, paint } = setup();
+  state.mode = 'attach';
+  const carrier = { stage: 'carrier', searching: false, origin: 'https://example.test' };
+  Object.assign(state.host, { outer: carrier });
+  Object.assign(state.host.core, { target: null });
+  paint();
+  const button = $('btnReconnect');
+  expect(button.hidden).toBe(false);
+  Object.assign(carrier, outer);
+  Object.assign(state.host.core, core);
+  button.onclick!();
+  expect(actions).toEqual([]);
+  paint();
+  expect(button.hidden).toBe(true);
 });

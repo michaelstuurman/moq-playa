@@ -265,8 +265,35 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
     ));
 
     expect(subscribedNames()).toEqual(['catalog', 'video']);
-    await expect(player.selectVideoTrack('video-locmaf')).rejects.toThrow(/locmafVersion/);
+    await expect(player.selectVideoTrack('video-locmaf')).rejects.toThrow(/unsupported LOCMAF version "9\.9"/);
     expect(subscribedNames()).not.toContain('video-locmaf');
+    await player.destroy();
+  });
+
+  // draft-einarsson-moq-locmaf-02 §5: the version rides in packagingMetadata.
+  it.each(['draft-02', 'draft-01'])('a %s catalog signalling packagingMetadata version=0.4 subscribes the locmaf track', async (version) => {
+    const init = initSegmentPayload(48);
+    const { locmafVersion: _draft01, ...noField } = LOCMAF_VIDEO;
+    const { player, mockMs, errors, subscribedNames } = await bootPlayer(JSON.stringify({ version,
+      tracks: [{ ...noField, packagingMetadata: 'version=0.4', initRef: 'v' }],
+      initDataList: [{ id: 'v', type: 'inline', data: b64(init) }] }));
+    expect(errors).toEqual([]);
+    expect(subscribedNames()).toEqual(['catalog', 'video']);
+    expect(mockMs.initialize).toHaveBeenCalledTimes(1);
+    await player.destroy();
+  });
+
+  it('a locmaf track whose packagingMetadata has no version key is never subscribed; the cmaf alternative is selected', async () => {
+    const init = initSegmentPayload(48);
+    const { locmafVersion: _draft01, ...noField } = LOCMAF_VIDEO;
+    const { player, subscribedNames } = await bootPlayer(JSON.stringify({ version: 'draft-02',
+      tracks: [
+        { ...noField, name: 'video-locmaf', packagingMetadata: 'other=1', altGroup: 1, bitrate: 3_000_000, initRef: 'v' },
+        { ...VIDEO_BASE, altGroup: 1, initRef: 'v' },
+      ],
+      initDataList: [{ id: 'v', type: 'inline', data: b64(init) }] }));
+    expect(subscribedNames()).toEqual(['catalog', 'video']);
+    await expect(player.selectVideoTrack('video-locmaf')).rejects.toThrow(/no LOCMAF version/);
     await player.destroy();
   });
 
@@ -277,7 +304,7 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
 
   /** One MOQT group of single-sample LOCMAF video objects (full header first, deltas after). */
   function locmafGroup(bmdt: number, count: number, firstFlags = SYNC_FLAGS): Uint8Array[] {
-    const encoder = new LocmafEncoder();
+    const encoder = new LocmafEncoder({ version: '0.3' });
     const state = new LocmafGroupState();
     return Array.from({ length: count }, (_, i) => serializeLocmafObject(encoder.encode(
       buildChunk({ bmdt: bmdt + i * 3000, samples: [{ duration: 3000, size: 10 + i, flags: i === 0 ? firstFlags : NON_SYNC_FLAGS }] }),
@@ -286,7 +313,7 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
 
   /** The canonical chunks an independent decoder reconstructs from the same objects. */
   function canonical(groupId: bigint, objects: Uint8Array[]): Uint8Array[] {
-    const decoder = new LocmafTrackDecoder(locmafInit);
+    const decoder = new LocmafTrackDecoder(locmafInit, { version: '0.3' });
     return objects.map((payload, i) => {
       const r = decoder.push(groupId, BigInt(i), payload);
       if (r.kind !== 'chunk') throw new Error(`expected a chunk, got ${r.kind}`);

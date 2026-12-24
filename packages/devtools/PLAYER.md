@@ -123,9 +123,42 @@ Exports use the existing sequential qlog format and schema URIs. Sanitized
 facts appear as `[devtools_observation:v1]` loglevel messages, with a metadata
 baseline and declared encoding. Object/control observations use dense
 retention; metrics/state use sparse retention, so object traffic does not
-evict the low-rate state window. Retention and truncation are disclosed by
-the recorder. Query strings, userinfo, tokens, init bytes and media payloads
+evict the low-rate state window. A recording has no age window or event
+count: it keeps everything from its start until a lane's byte budget fills,
+then evicts that lane's oldest events. Retention and truncation are disclosed
+by the recorder. Query strings, userinfo, tokens, init bytes and media payloads
 are not copied into facts or recording data.
+
+A recording writes a metric fact when its value or availability changes, not
+on every sample. Every current metric is also written when the recording
+starts, every five seconds, and when it stops; the first and last sets repeat
+the latest sampled values. The `trace_capabilities` declaration states this as
+`metric_encoding: "on-change"` with `metric_keyframe_ms`. A reader holds each
+metric's last recorded value until its next record. A recording without
+`metric_encoding` holds every sample and reads the same way. The panel still
+receives every sample.
+
+With `player-events`, the first attachment installs seven listeners and the
+last detach removes them. Live batches and recordings share the same facts
+at emission time. Each fact fits in 512 bytes of compact JSON. Each source
+admits 16 events per rolling second across all listeners. Reattaching keeps
+the window until a new run. Excess events, invalid start groups and skipped
+stalls or jumps with negative or non-finite values increment `diagnostic_limit_events`.
+
+- `stall` and `stall_recovered` produce `stall` facts with elapsed time at
+  detection or full duration at recovery. Only `media-gap` retains a cause.
+  Pause, seek or destroy can cancel a stall without recovery.
+- `quality_switching`, `quality_switched` and `quality_switch_failed` produce
+  `quality_switch` facts with already announced IDs for exact matches or null.
+  Reasons are `manual`, `bandwidth`, `recovery` or `other`. Errors are omitted.
+- `recovery_action` retains the action label or `other`, known trigger, method
+  and media type labels, numeric details and a valid uint64 start group.
+  Invalid groups become null. Supplied reasons become `[redacted]`, absent ones null.
+- `gap_jump` records the playhead positions, hole width and wait.
+
+Event facts never publish track names or namespaces. The stats report counts
+freezes. See [Player events](../devtools-protocol/PROTOCOL.md#player-events-minor-4)
+for all fields and labels.
 
 The baseline contains session, request and track state, not earlier media
 receipts. An output observed during recording may refer to an input received
@@ -192,6 +225,13 @@ The shared outcome vocabulary currently contains:
 - Unavailable evidence: `completion unproven`, which is not a media discard.
 
 `decoder reset` names a reset of the media processing path, including MSE.
+
+MSE rejects video below the committed floor as `stale group`. Older audio remains
+eligible only when the playhead is readable and precedes every later committed
+group's estimated start. Missing or retired later timing makes it stale. For
+media wholly within the skipped-gap limit, video still gets `late segment` and
+audio needs at least one estimated end after the playhead to avoid that refusal.
+Replay and other append checks still apply.
 Reasons describe an observed local outcome; they do not infer publisher age or
 prove that every copy of an Object was lost.
 
@@ -279,6 +319,8 @@ change the SDK's legacy statistics or playback policy.
 | Session receive bitrate | Successive `payloadBytesReceived` deltas divided by report timestamp deltas, in bps; the definition gives the actual interval. No first sample, reset or gap above 2.5 s; observed idle is zero |
 | Video decode submissions and rendered frames | `video-playout.framesDecoded` (commands) and `framesRendered` (renderer callbacks), count |
 | Frames dropped | `video-playout.framesDropped`, count when available |
+| Native frame total | `video-playout.totalVideoFrames`, count on the media-element path only: the element's total frames, drops included. No ratio is reported |
+| Startup join | `playback.startupJoin`, a label committed at the first frame: the group decoding started from, relative to the accepted Largest Group. `current-group` (that group, from warm-start history), `next-group-fallback` (a later group although history was requested) or `next-group`; absent until then and when undecided. Measured when the object is admitted for decoding; it does not prove the first frame shown came from that group |
 | AV skew | `playback.avSkewMs`, ms |
 | Video buffer depth | `playback.videoBufferDepth`, seconds; frame paths approximate Group/GOP depth |
 | Capture timestamp age and encode-to-presentation | Report fields under their own names and units; neither proves end-to-end latency |
@@ -299,3 +341,24 @@ AudioContext values in seconds. Charts are scoped to each report entry ID;
 no overlapping session or subscription is chosen implicitly. Unavailable fields
 remove current values; absence never becomes zero. Chart peaks and bars describe
 retained samples of that same entry. Recording elapsed time is unavailable.
+
+## Connection capture
+
+Import `installConnectionDiagnostics` from `@openmoq/devtools/connection` for
+a bare `MoqtConnection`. It is absent from the package root. Pass `registry`
+and explicit `exposure`; optional `clock`, `recording`, `limits` and `modules`
+have the same meaning as for the player install. Optional `source` accepts a
+`ConnectionStatsSource` made with application entries and publication metadata;
+otherwise the cached connection source is used. No transport behavior changes.
+
+The install observes session and request facts while attached or recording,
+reads reports each second, and probes session/request state every 250 ms. A
+connection close observer runs after terminal cleanup and releases inactive
+installs immediately. While active,
+close emits a final report before ending capture, allowing a one-second drain window.
+An unsettled read cannot extend that window. Detach stops observation and
+sampling; `dispose()` also unregisters the source and suppresses pending results.
+Duplicate installs on the same connection and registry throw; disposing allows
+a fresh run with the same source identity. Closed connections cannot be installed.
+Reports and recordings redact failure reasons and serialize bigint identifiers
+as decimal strings. Endpoint information is unavailable on a bare connection.

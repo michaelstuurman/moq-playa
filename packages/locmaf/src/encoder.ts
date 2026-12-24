@@ -2,8 +2,8 @@
  * Canonical LOCMAF encoding of CMAF chunks. Stateless; the in-group state is
  * passed in and kept identical in shape to the reconstructor's.
  *
- * @see draft-einarsson-moq-locmaf-01 sections 9 (rawBoxes fallback), 11.1
- *   (emission rules), 12 (deltas), 15.9 (canonical encoding)
+ * @see draft-einarsson-moq-locmaf-02 sections 9 (rawBoxes fallback), 10.1,
+ *   11.1 (emission rules), 12 (deltas), 15.9 (canonical encoding)
  * @module
  */
 
@@ -11,13 +11,29 @@ import { parseCmafChunk } from './cmaf-chunk.js';
 import { validateRawBoxes } from './deserializer.js';
 import { allEqual, equalExceptFirst, totalDuration, type LocmafEffectiveSamples } from './effective.js';
 import { LocmafFormatError } from './errors.js';
-import { LocmafFieldId as F, fieldKind } from './fields.js';
+import { LOCMAF_VERSION, LocmafFieldId as F, fieldKind, type LocmafVersion } from './fields.js';
 import type { LocmafGroupState } from './group-state.js';
 import { LocmafHeader, type LocmafObject } from './model.js';
+import { trackTrunVersionOne } from './reconstruct.js';
 import type { LocmafTrackContext } from './track-context.js';
 import { zigzagDecode, zigzagEncode } from './vi64.js';
 
+/** Options of a {@link LocmafEncoder}. */
+export interface LocmafEncoderOptions {
+    /**
+     * Packaging version to emit (default {@link LOCMAF_VERSION}). Version 0.3
+     * carries no mfhd sequence number, so its receivers reconstruct 0.
+     */
+    readonly version?: LocmafVersion;
+}
+
 export class LocmafEncoder {
+    private readonly version: LocmafVersion;
+
+    constructor(options: LocmafEncoderOptions = {}) {
+        this.version = options.version ?? LOCMAF_VERSION;
+    }
+
     /**
      * Encode one CMAF chunk (genBoxes + moof + mdat) as a LOCMAF Object.
      *
@@ -37,13 +53,18 @@ export class LocmafEncoder {
             if (!(e instanceof LocmafFormatError)) throw e;
             parsed = { fits: false as const, reason: e.message };
         }
+        // A video track without an edit list reconstructs a version 1 trun
+        // (section 15.6), whose signed offsets cannot hold one above 2^31 - 1.
+        if (parsed.fits && trackTrunVersionOne(context, this.version) && parsed.effective.compositionTimeOffsets.some((c) => c > 0x7fffffff)) {
+            parsed = { fits: false as const, reason: 'composition time offset does not fit a version 1 trun' };
+        }
         if (!parsed.fits) {
             validateRawBoxes(chunk);
             state.clear();
             state.noteObject(objectId);
             return { kind: 'rawBoxes', boxes: chunk };
         }
-        const effective = parsed.effective;
+        const effective = this.version === '0.3' ? { ...parsed.effective, sequenceNumber: 0 } : parsed.effective;
         const represented = representedFields(effective, parsed.sencPerSampleIvSize, context);
         const previous = state.lastEffective;
         const reference = state.reference;
@@ -53,7 +74,15 @@ export class LocmafEncoder {
             || objectId !== state.lastObjectId + 1n
             || effective.baseMediaDecodeTime !== state.baseMediaDecodeTime + totalDuration(previous);
         const header = full || reference === null ? represented.copy(true) : deltaFields(represented, reference);
-        state.anchor(represented, effective, objectId);
+        const sequenceNumber = effective.sequenceNumber ?? 0;
+        const step = full || previous === null ? 0 : Number(BigInt.asIntN(32, BigInt(sequenceNumber) - BigInt(previous.sequenceNumber ?? 0)));
+        if (full && sequenceNumber !== 0) {
+            header.set(F.MFHD_SEQUENCE_NUMBER, { kind: 'scalar', value: BigInt(sequenceNumber) });
+        } else if (!full && step !== state.sequenceStep) {
+            // Section 12.3: field 20 carries the change of the step, never a deletion (15.9).
+            header.set(F.MFHD_SEQUENCE_NUMBER_STEP, { kind: 'scalar', value: zigzagEncode(BigInt(step - state.sequenceStep)) });
+        }
+        state.anchor(represented, effective, objectId, undefined, step);
         return { kind: 'moof', genBoxes: parsed.genBoxes, header, mdat: parsed.mdat };
     }
 }
@@ -115,12 +144,14 @@ export function representedFields(e: LocmafEffectiveSamples, sencPerSampleIvSize
  */
 export function deltaFields(represented: LocmafHeader, reference: LocmafHeader): LocmafHeader {
     const delta = new LocmafHeader(false);
-    const deleted = reference.ids().filter((id) => id !== F.TFDT_BASE_MEDIA_DECODE_TIME && !represented.has(id));
+    const derived = (id: number) => id === F.TFDT_BASE_MEDIA_DECODE_TIME
+        || id === F.MFHD_SEQUENCE_NUMBER || id === F.MFHD_SEQUENCE_NUMBER_STEP;
+    const deleted = reference.ids().filter((id) => !derived(id) && !represented.has(id));
     if (deleted.length > 0) {
         delta.set(F.DELTA_DELETED_LOCMAF_IDS, { kind: 'list', values: deleted.map((id) => BigInt(id)) });
     }
     for (const id of represented.ids()) {
-        if (id === F.TFDT_BASE_MEDIA_DECODE_TIME) continue;
+        if (derived(id)) continue;
         const current = represented.get(id)!;
         const previous = reference.get(id);
         if (current.kind === 'scalar') {

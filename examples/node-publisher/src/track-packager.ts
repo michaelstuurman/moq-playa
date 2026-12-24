@@ -5,7 +5,7 @@
  *  - `cmaf`   (default): one CMAF chunk per Object, verbatim; loop iterations
  *    after the first send tfdt-rebased copies (see cmaf-loop-rebase.ts).
  *  - `locmaf`: the same (rebased) chunk, encoded as one LOCMAF Object
- *    (draft-einarsson-moq-locmaf-01). Each group starts from a fresh
+ *    (draft-einarsson-moq-locmaf-02). Each group starts from a fresh
  *    {@link LocmafGroupState} and its first Object is forced to a full header
  *    (section 3: the first moof-carrying Object of each group). A timeline jump
  *    inside a group re-anchors with a full header on its own (section 15.9,
@@ -16,6 +16,7 @@
  * @module
  */
 import {
+  LOCMAF_VERSION,
   LocmafEncoder,
   LocmafFormatError,
   LocmafGroupState,
@@ -26,6 +27,9 @@ import {
 import type { LoadedTrack } from './fixture.js';
 import { analyzeLoopSpan, rebaseTfdtCopy } from './cmaf-loop-rebase.js';
 
+/** Shared by the encoder and the catalog version key (draft-einarsson-moq-locmaf-02 §5). */
+export const PUBLISHED_LOCMAF_VERSION = LOCMAF_VERSION;
+
 /** Media Object packaging for a publish run. */
 export type MediaPackaging = 'cmaf' | 'locmaf';
 
@@ -33,7 +37,7 @@ export class TrackObjectSource {
   /** Loop span in the track's timescale, or null when the chunks are not parseable CMAF. */
   readonly spanTicks: bigint | null;
   private readonly context: LocmafTrackContext | null;
-  private readonly encoder = new LocmafEncoder();
+  private readonly encoder = new LocmafEncoder({ version: PUBLISHED_LOCMAF_VERSION });
 
   /**
    * @throws {Error} in `locmaf` mode when the track's init is not a CMAF Header

@@ -37,6 +37,10 @@ const caseArg = process.argv.indexOf('--case');
 // Opt-in only: a shaped run without `--case` selects the ABR calibration case.
 const netShape = await netShapeOption(process.argv, process.env);
 const selectedCase = caseArg < 0 ? netShape ? 'abr-net-shape' : null : process.argv[caseArg + 1];
+const cmafAudioSwitches = [
+  { name: 'cmaf-audio-language-switch-same-set', fixture: 'audioSwitchSameSet', audioSwitchMode: 'same-set', audioHz: 880 },
+  { name: 'cmaf-audio-language-switch-reference-map', fixture: 'audioSwitchMapped', audioSwitchMode: 'reference-map', audioHz: 880 },
+].filter(scenario => selectedCase === null || scenario.name === selectedCase);
 const tailCase = ['cmaf-group-tail-ordinary', 'cmaf-group-tail-held'].includes(selectedCase);
 const tailExpectedLoss = tailCase && selectedCase.endsWith('-held') && process.env.PLAYER_TAIL_EXPECT_LOSS === '1';
 const onInterrupt = () => abort.abort(new Error('Playback test interrupted'));
@@ -201,11 +205,9 @@ try {
       result.fixtures.examplePrograms = { kind: 'metadata-only', source: result.fixtures.alternatives,
         tracks: manifest.tracks.map(({ name, renderGroup, altGroup }) => ({ name, renderGroup, altGroup })) };
     }
-    if (selectedCase === 'cmaf-audio-language-switch-same-set' || selectedCase === 'cmaf-audio-language-switch-reference-map') {
-      const sameSet = selectedCase === 'cmaf-audio-language-switch-same-set';
-      const variant = sameSet ? 'audioSwitchSameSet' : 'audioSwitchMapped';
-      result.fixtures[variant] = await prepareAudioSwitchVariant(join(artifacts, 'alternatives'), join(artifacts, variant),
-        result.fixtures.alternatives, sameSet);
+    for (const { fixture, audioSwitchMode } of cmafAudioSwitches) {
+      result.fixtures[fixture] = await prepareAudioSwitchVariant(join(artifacts, 'alternatives'), join(artifacts, fixture),
+        result.fixtures.alternatives, audioSwitchMode === 'same-set');
     }
     result.fixtures.views = await prepareFixture(join(artifacts, 'views'), namespace, false, abort.signal, false, 'aac', true);
     result.fixtures.loc = await prepareFixture(join(artifacts, 'loc'), namespace, false, abort.signal, false, 'opus');
@@ -218,10 +220,19 @@ try {
     }
     if (selectedCase === 'loc-program-switch-reference-map' || selectedCase === 'loc-view-switch-reference-map'
         || mseProgramSwitchCases.some(item => item.name === selectedCase)) {
+      const selected = mseProgramSwitchCases.find(item => item.name === selectedCase);
+      const reinit = selected?.reinit ? selected.mode : undefined;
+      const mux = reinit ? { tracks: {
+        'video-360': { trackId: 1, videoTimescale: 12288, videoLevel: reinit === 'view' ? '4.0' : '3.0',
+          expectedCodec: reinit === 'view' ? 'avc1.42c028' : 'avc1.42c01e' },
+        'video-720': { trackId: 3, videoTimescale: 60000, videoLevel: '4.0', expectedCodec: 'avc1.42c028' },
+        'video-1080': { trackId: 4, videoTimescale: 90000, videoLevel: '4.0', expectedCodec: 'avc1.42c028' },
+        ...(reinit === 'program' && { 'audio-es': { trackId: 5 } }),
+      } } : {};
       result.fixtures.locProgramAlternatives = await prepareFixture(join(artifacts, 'locProgramAlternatives'), namespace,
-        false, abort.signal, true, 'opus');
+        false, abort.signal, true, 'opus', false, mux);
       result.fixtures.locProgramSwitch = await prepareProgramSwitchVariant(join(artifacts, 'locProgramAlternatives'),
-        join(artifacts, 'locProgramSwitch'), result.fixtures.locProgramAlternatives);
+        join(artifacts, 'locProgramSwitch'), result.fixtures.locProgramAlternatives, reinit);
     }
     result.fixtures.retimed = await prepareFixture(join(artifacts, 'retimed'), namespace, false, abort.signal, false, 'aac', false,
       { videoTimescale: 60000 });
@@ -252,6 +263,12 @@ try {
   result.platform.browser = browser.version();
   const vite = launch('vite', process.execPath, ['_tests/player-acceptance/serve.mjs'], {}, join(root, 'examples'));
   const webUrl = await waitForLine(vite, /Acceptance page: (http:\/\/127\.0\.0\.1:\d+\/)/);
+  const explicitAudioSwitches = [
+    { name: 'cmaf-audio-language-switch', fixture: 'alternatives', audioSwitchMode: 'unmapped-refusal', audioHz: 440 },
+    { name: 'cmaf-audio-language-switch-live-resync', fixture: 'alternatives', audioSwitchMode: 'live-resync', audioHz: 880 },
+    { name: 'loc-audio-language-switch-same-set', fixture: 'locAudioSwitchSameSet', audioSwitchMode: 'same-set', audioHz: 880,
+      version: 4, mode: 'media' },
+  ].filter(scenario => scenario.name === selectedCase);
   const scenarios = [
     ...['ordinary', 'held'].map(mode => ({ name: `cmaf-group-tail-${mode}`, fixture: 'moving', tailMode: mode,
       silent: false, expectedFailure: mode === 'held' && tailExpectedLoss ? 'tail-loss-control' : null }))
@@ -265,23 +282,15 @@ try {
       silent: false, expectedFailure: null,
       expected: { videoWidth: 1920, videoHeight: 1080, audioHz: 440, videoFps: 24, outputKind: 'canvas' } }]
       : []).filter(scenario => scenario.name === selectedCase),
-    // Explicit-only until each policy is qualified. The original distinct-set
-    // fixture is now a refusal control; its recorded index-only red is retained.
-    ...[
-      { name: 'cmaf-audio-language-switch', fixture: 'alternatives', audioSwitchMode: 'unmapped-refusal', audioHz: 440 },
-      { name: 'cmaf-audio-language-switch-same-set', fixture: 'audioSwitchSameSet', audioSwitchMode: 'same-set', audioHz: 880 },
-      { name: 'cmaf-audio-language-switch-reference-map', fixture: 'audioSwitchMapped', audioSwitchMode: 'reference-map', audioHz: 880 },
-      { name: 'cmaf-audio-language-switch-live-resync', fixture: 'alternatives', audioSwitchMode: 'live-resync', audioHz: 880 },
-      { name: 'loc-audio-language-switch-same-set', fixture: 'locAudioSwitchSameSet', audioSwitchMode: 'same-set', audioHz: 880,
-        version: 4, mode: 'media' },
-    ].filter(scenario => scenario.name === selectedCase).map(scenario => ({ ...scenario,
+    ...[...cmafAudioSwitches, ...explicitAudioSwitches].map(scenario => ({ ...scenario,
       audioSwitch: true, alternatives: true, level: 2, lang: 'en', silent: false, expectedFailure: null,
       expected: { videoWidth: 640, videoHeight: 360, audioHz: scenario.audioHz, videoFps: 24,
         outputKind: scenario.version ? 'canvas' : 'video' },
     })),
-    ...mseProgramSwitchCases.filter(item => item.name === selectedCase).map(({ name, mode, outcome }) => ({
+    ...mseProgramSwitchCases.filter(item => item.name === selectedCase).map(({ name, mode, outcome, reinit }) => ({
       name, mseProgramSwitch: mode, mseOutcome: outcome, fixture: 'locProgramSwitch', silent: false, expectedFailure: null,
-      expected: { videoWidth: 640, videoHeight: 360, audioHz: outcome === 'adopt' && mode === 'program' ? 880 : 440,
+      expected: { videoWidth: reinit && outcome === 'adopt' ? mode === 'view' ? 1280 : 1920 : 640,
+        videoHeight: reinit && outcome === 'adopt' ? mode === 'view' ? 720 : 1080 : 360, audioHz: outcome === 'adopt' && mode === 'program' ? 880 : 440,
         videoFps: 24, outputKind: 'video' },
     })),
     // These cases run only when explicitly selected.
@@ -454,7 +463,7 @@ try {
       video: 'H.264', audio: 'Opus', output: 'canvas/Web Audio', properties: 'd18-delta-vi64' }
       : { packaging: scenario.locmaf ? 'locmaf' : 'cmaf', video: 'H.264', audio: 'AAC',
           output: scenario.locmaf === 'frame' ? 'canvas/Web Audio' : 'MSE',
-          ...(scenario.locmaf ? { locmafVersion: '0.3', decoding: scenario.locmaf } : {}) };
+          ...(scenario.locmaf ? { locmafVersion: result.fixtures[scenario.fixture].locmaf[0].version, decoding: scenario.locmaf } : {}) };
     result.cases.push(caseResult);
     try {
       if (scenario.manualSwitch) {

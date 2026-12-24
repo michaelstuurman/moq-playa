@@ -22,10 +22,13 @@ export interface MseProgramObserverSnapshot {
   overflow: boolean;
   failures: string[];
   segments: MseProgramSegment[];
-  queues: Array<{ timeMs: number; kind: 'acquire' | 'refused'; roles: ('video' | 'audio')[] }>;
+  retypes: Array<{ role: 'video' | 'audio'; codec: string; init: string; startedAtMs: number;
+    settledAtMs: number | null; failed: boolean }>;
+  queues: Array<{ coverageEnd?: number; timeMs: number; kind: 'acquire' | 'refused'; roles: ('video' | 'audio')[] }>;
 }
 export interface MseProgramPageHooks {
   mseProgramSnapshot(): MseProgramObserverSnapshot;
+  mseProgramReady(sample: import('./assessment.mjs').PlaybackSample | undefined, request: MseProgramReadiness): boolean;
   armMseQueueRefusal(): void;
   selectMseMapped(mode: 'program' | 'view', variant: import('./program-switch.fixture.mjs').ProgramSwitchVariant): Promise<{
     timeline: Awaited<ReturnType<Window['playerAcceptance']['selectProgramMapped']>>; refusal: string | null;
@@ -40,3 +43,12 @@ export function observeMseProgramSwitch(): {
   snapshot(): MseProgramObserverSnapshot;
   dispose(): void;
 };
+
+export interface MseProgramReadiness {
+  requestedAtMs: number;
+  frames: number;
+  hz: number;
+  width: number;
+  height: number;
+  target: string | null;
+}

@@ -71,18 +71,56 @@ export function validateMsf02Fields(obj: Record<string, unknown>, partial = fals
     }
 }
 
-/** MSF-02 §5.2.5: known keys only, first occurrence wins. */
+/**
+ * Keys each packaging defines for packagingMetadata: LOC's streamMapping
+ * (MSF-02 §5.2.5), and LOCMAF's version (draft-einarsson-moq-locmaf-02 §5).
+ */
+const PACKAGING_METADATA_KEYS: Readonly<Record<string, readonly string[]>> = {
+    loc: ['streamMapping'],
+    locmaf: ['version'],
+};
+
+/**
+ * MSF-02 §5.2.5: known keys only, first occurrence wins. With `packaging`
+ * undefined (a delta clone or update that inherits it) the keys of every known
+ * packaging are kept and no default is applied; the merged track is filtered
+ * by its own packaging when it is resolved.
+ */
 export function parsePackagingMetadata(raw: unknown, packaging: unknown): Readonly<Record<string, string>> {
     const result: Record<string, string> = {};
-    if (packaging !== 'loc') return result;
+    const keys = packaging === undefined ? Object.values(PACKAGING_METADATA_KEYS).flat()
+        : typeof packaging === 'string' && Object.hasOwn(PACKAGING_METADATA_KEYS, packaging) ? PACKAGING_METADATA_KEYS[packaging] : undefined;
+    if (keys === undefined) return result;
     if (typeof raw === 'string') {
         for (const pair of raw.split(';')) {
             const equals = pair.indexOf('=');
             if (equals < 1) continue;
             const key = pair.slice(0, equals), value = pair.slice(equals + 1);
-            if (key === 'streamMapping' && !(key in result) && value && !/[\s=;]/.test(value)) result[key] = value;
+            if (!keys.includes(key) || key in result) continue;
+            if (value && !/[\s=;]/.test(value)) result[key] = value;
+            // MSF-02 §5.2.5 and LOCMAF-02 §5: an invalid first version still reserves the key.
+            else if (key === 'version') result[key] = '';
         }
     }
-    result['streamMapping'] ??= 'group';
+    if (packaging === 'loc') result['streamMapping'] ??= 'group';
     return result;
+}
+
+// MSF-02 §§5.1.6, 5.3 inherit the whole attribute across deltas, even when
+// §5.2.5 hides its keys. Shallow track copies share the projection until
+// an override replaces it. Remember absence too, so LOC defaults stay implicit.
+type PackagingMetadata = Readonly<Record<string, string>>;
+const metadataSources = new WeakMap<PackagingMetadata, string | undefined>();
+
+export function parsePackagingMetadataWithSource(raw: unknown, packaging: unknown): PackagingMetadata {
+    const metadata = parsePackagingMetadata(raw, packaging);
+    metadataSources.set(metadata, typeof raw === 'string' ? raw : undefined);
+    return metadata;
+}
+
+export function packagingMetadataSource(metadata: PackagingMetadata | undefined): string | undefined {
+    if (metadata === undefined) return undefined;
+    if (metadataSources.has(metadata)) return metadataSources.get(metadata);
+    // Caller-built records and structured clones retain only visible keys.
+    return Object.entries(metadata).map(([key, value]) => `${key}=${value}`).join(';');
 }

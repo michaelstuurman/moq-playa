@@ -1,3 +1,5 @@
+import { createConnectionStatsSource } from '@openmoq/webtransport/stats';
+import { broadcastStatsOptions, formatPublisherStats } from '../shared/publisher-stats.js';
 /**
  * Broadcast example — publish camera/screen to a MoQ relay.
  *
@@ -13,6 +15,8 @@
  * @module
  */
 
+import { DiagnosticRegistry, installDiagnosticBridge, type PageBridge } from '@openmoq/devtools';
+import { installConnectionDiagnostics } from '@openmoq/devtools/connection';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { varint } from '@openmoq/transport';
 import { BroadcastSession } from './broadcast-session.js';
@@ -33,6 +37,32 @@ import {
 // ─── URL params ──────────────────────────────────────────────────────
 
 const params = new URLSearchParams(window.location.search);
+const modes = params.getAll('devtools');
+const exposure = modes.length === 1 && (modes[0] === 'development' || modes[0] === 'production') ? modes[0] : null;
+
+// Discovery can precede Camera. Keep one bridge across successive broadcasts.
+let diagnostics: { registry: DiagnosticRegistry; bridge: PageBridge } | null = null;
+if (exposure) {
+  const indicator = document.getElementById('devtools-mode')!;
+  let registry: DiagnosticRegistry | undefined;
+  try {
+    registry = new DiagnosticRegistry();
+    diagnostics = { registry, bridge: installDiagnosticBridge(registry) };
+    indicator.textContent = `Playa DevTools enabled (${exposure})`;
+    window.addEventListener('pagehide', event => {
+      if (event.persisted || !diagnostics) return;
+      const current = diagnostics;
+      diagnostics = null;
+      try { current.bridge.dispose(); } finally { current.registry.dispose(); }
+    });
+  } catch {
+    diagnostics?.bridge.dispose();
+    diagnostics = null;
+    registry?.dispose();
+    indicator.textContent = 'Playa DevTools bridge unavailable';
+  }
+}
+
 const videoCodec = params.get('codec') ?? 'avc1.42001f'; // Baseline Level 3.1 (720p)
 const videoBitrate = parseInt(params.get('bitrate') ?? '2000', 10) * 1000;
 const keyframeInterval = parseInt(params.get('keyframe') ?? '60', 10);
@@ -103,6 +133,7 @@ const locVersion = locParam === '1' ? 1 : locParam === '5' ? 5 : 4;
     if (sCodec.value !== 'avc1.42001f') np.set('codec', sCodec.value);
     if (sBitrate.value !== '2000') np.set('bitrate', sBitrate.value);
     if (sKeyframe.value !== '60') np.set('keyframe', sKeyframe.value);
+    if (exposure) np.set('devtools', exposure);
     const qs = np.toString();
     window.location.href = window.location.pathname + (qs ? '?' + qs : '');
   });
@@ -112,6 +143,8 @@ const locVersion = locParam === '1' ? 1 : locParam === '5' ? 5 : 4;
 
 const preview = document.getElementById('preview') as HTMLVideoElement;
 const statusEl = document.getElementById('status')!;
+const statsEl = document.getElementById('publish-stats')!;
+statsEl.textContent = formatPublisherStats(new Map());
 const viewerCard = document.getElementById('viewer-card')!;
 const shareBtn = document.getElementById('share-btn')!;
 const shareBackdrop = document.getElementById('share-backdrop')!;
@@ -348,6 +381,23 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         onSessionClosed: () => { if (currentAttempt === attempt) void stopBroadcast(); },
       }), (sess) => sess.shutdown());
 
+      const stats = createConnectionStatsSource(conn, broadcastStatsOptions(namespace.split('/'), {
+        catalog: () => session.publishedCatalog, publisher: session.publisher, capture: capture!, video: videoEncoder!, audio: audioEncoder,
+      }));
+      if (diagnostics && exposure) {
+        try {
+          ctx.adopt(installConnectionDiagnostics(conn, { registry: diagnostics.registry, exposure, source: stats }), handle => handle.dispose());
+        } catch {
+          log('DevTools diagnostics unavailable for this broadcast.');
+        }
+      }
+      const timer = setInterval(() => {
+        void stats.getStats().then(report => {
+          if (currentAttempt === attempt) statsEl.textContent = formatPublisherStats(report);
+        }).catch(() => { if (currentAttempt === attempt) statsEl.textContent = formatPublisherStats(new Map()); });
+      }, 1000);
+      ctx.onCancel(() => clearInterval(timer));
+
       // No await between connect resolution and these assignments — nothing
       // can be missed. Handlers reference only this attempt's session.
       conn.onClose = (error, reason) => {
@@ -465,6 +515,7 @@ async function stopBroadcast(): Promise<void> {
 }
 
 function resetBroadcastUi(): void {
+  statsEl.textContent = formatPublisherStats(new Map());
   preview.srcObject = null;
   statusEl.textContent = 'Ready';
   liveBadge.classList.remove('visible');

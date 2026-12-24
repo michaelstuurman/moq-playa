@@ -4,7 +4,10 @@ import { MoqtPlayer } from './player.js';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 
 afterEach(() => vi.restoreAllMocks());
-function read(object: object, key: string): unknown { return Reflect.get(object, key); }
+function read(object: object, key: string): unknown {
+  if (key === 'timelineRequestId') return (object as { primaryTimeline(): { requestId: bigint | null } | null }).primaryTimeline()?.requestId;
+  return Reflect.get(object, key);
+}
 function set(object: object, key: string, value: unknown): void { Reflect.set(object, key, value); }
 function mseAttempt(connection: unknown, cancel: () => void, playbackCancel = vi.fn()) {
   return { connection, retired: false, bridges: new Set(), retrievals: new Map([['video', { cancel, requests: { handleStreamClose: () => false, handleStreamOpen: () => false, handleControl: () => false } }]]),
@@ -60,7 +63,7 @@ describe('timeline and close ownership', () => {
     });
     const old = await fixture(18); spy.mockRestore();
     const successor = await fixture(18);
-    const fields = ['connection', 'timelineSource', 'timelineState', 'timelineRequestId', 'activeSubscriptions'] as const;
+    const fields = ['connection', 'timelines', 'roleTimeline', 'activeSubscriptions'] as const;
     const saved = fields.map(field => read(old.player, field));
     try {
       const id = read(old.player, 'timelineRequestId');
@@ -103,6 +106,39 @@ describe('timeline and close ownership', () => {
       await f.sendTimeline(); await destruction; await flush(32);
       expect(loaded).toHaveBeenCalledOnce();
       expect(duration, 'duration event must not follow retirement').not.toHaveBeenCalled();
+    } finally { await f.destroy(); }
+  });
+
+  it('a later independent timeline Object with a shorter window keeps seekableStart at the oldest received entry', async () => {
+    const f = await fixture(18);
+    const stream = await f.server.openSubgroup(300n, 1n, 0n, { publisherPriority: 128 });
+    try {
+      expect(f.player.seekableStart).toBe(1000);
+      await f.server.sendObject(stream, 0n, new TextEncoder().encode(JSON.stringify([[2000, [4, 0], 0], [5000, [5, 0], 0]])));
+      await flush(128);
+      expect(f.player.duration).toBe(5000);
+      expect(f.player.seekableStart).toBe(1000);
+    } finally { await f.server.closeSubgroup(stream); await f.destroy(); }
+  });
+
+  it.each([14, 16, 18, 22, 23] as const)('pause keeps the media timeline forwarded, so duration follows new entries (draft %i)', async draft => {
+    const f = await fixture(draft), duration = vi.fn(); f.player.on('duration_changed', duration);
+    try {
+      const forward = (name: string) => f.server.session.getIncomingSubscription(f.requests.find(r => r.name === name)!.id)?.forwardState;
+      expect(forward('timeline')).toBe(1);
+      expect(forward('video')).toBe(1);
+      f.player.pause(); await flush(64);
+      expect(forward('timeline')).toBe(1);
+      expect(forward('video')).toBe(0);
+      const timeline = read(f.player, 'timelineRequestId');
+      expect(f.update).toHaveBeenCalledWith(expect.anything(), { forward: 0 });
+      expect(f.update.mock.calls.map(([id]) => BigInt(id as bigint))).not.toContain(timeline);
+      await f.sendTimeline();
+      expect(f.player.duration).toBe(5000);
+      expect(duration).toHaveBeenCalledWith(expect.objectContaining({ durationMs: 5000 }));
+      f.player.play(); await flush(64);
+      expect(forward('video')).toBe(1);
+      expect(forward('timeline')).toBe(1);
     } finally { await f.destroy(); }
   });
 

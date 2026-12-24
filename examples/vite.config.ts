@@ -35,15 +35,23 @@ export default defineConfig({
     // or: npx vite --host
     ...(process.env.VITE_HOST ? { host: process.env.VITE_HOST } : {}),
   },
+  // Pre-bundled dependencies use the same target as the build; the default
+  // dev target cannot lower the syntax some published dependencies ship.
+  optimizeDeps: {
+    esbuildOptions: { target: 'es2022' },
+  },
   resolve: {
     alias: {
       '@openmoq/transport/trace-recorder': resolve(__dirname, '../packages/transport/src/qlog/trace-recorder.ts'),
       '@openmoq/transport': resolve(__dirname, '../packages/transport/src/index.ts'),
+      '@openmoq/webtransport/stats': resolve(__dirname, '../packages/webtransport/src/stats.ts'),
       '@openmoq/webtransport': resolve(__dirname, '../packages/webtransport/src/index.ts'),
       '@openmoq/msf': resolve(__dirname, '../packages/msf/src/index.ts'),
       '@openmoq/loc': resolve(__dirname, '../packages/loc/src/index.ts'),
       '@openmoq/locmaf': resolve(__dirname, '../packages/locmaf/src/index.ts'),
       '@openmoq/playback': resolve(__dirname, '../packages/playback/src/index.ts'),
+      '@openmoq/devtools-protocol': resolve(__dirname, '../packages/devtools-protocol/src/index.ts'),
+      '@openmoq/devtools/connection': resolve(__dirname, '../packages/devtools/src/connection.ts'),
       '@openmoq/devtools/player': resolve(__dirname, '../packages/devtools/src/player.ts'),
       '@openmoq/devtools': resolve(__dirname, '../packages/devtools/src/index.ts'),
       '@openmoq/player/diagnostics': resolve(__dirname, '../packages/player/src/media-diagnostics.ts'),

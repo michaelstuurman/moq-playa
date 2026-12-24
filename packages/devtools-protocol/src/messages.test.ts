@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decodeMessage, encodeMessage } from './index.js';
+import { decodeMessage, encodeMessage, projectObservation } from './index.js';
 import type { KnownFact, Message } from './index.js';
 import { batchFixture, failureFixture, fixtureTarget, helloFixture, snapshotFixture } from './fixtures.js';
 
@@ -43,6 +43,11 @@ const facts = {
     offeredProtocols: ['moqt-22'], negotiatedProtocol: null, policy: 'strict' },
   recording: { kind: 'recording', recordingId: 'record-1', ownerAttachmentId: 'attachment-1', state: 'recording' },
   source_state: { kind: 'source_state', state: 'ended', reason: 'disposed' },
+  stall: { kind: 'stall', phase: 'started', durationMs: 120, cause: null },
+  quality_switch: { kind: 'quality_switch', phase: 'switched', fromTrackId: 'track-1', toTrackId: null, reason: 'bandwidth' },
+  recovery_action: { kind: 'recovery_action', action: 'resubscribe', trigger: null, rung: null, method: null, byMs: null,
+    mediaType: null, attempt: null, startGroup: '18446744073709551615', reason: null },
+  gap_jump: { kind: 'gap_jump', fromSec: 10.2, toSec: 10.6, holeSec: 0.4, waitedMs: 300 },
 } as const satisfies { [K in KnownFact['kind']]: Extract<KnownFact, { kind: K }> };
 
 describe('command and evidence projections', () => {
@@ -55,6 +60,43 @@ describe('command and evidence projections', () => {
 
   it.each(Object.values(facts))('retains the $kind fact', fact => {
     const batch: Message = { ...batchFixture, events: [{ ...batchFixture.events[0], fact }] };
+    expect(decodeMessage(encodeMessage(batch))).toEqual({ ok: true, message: batch });
+  });
+
+  it('keeps each maximal player event within 512 UTF-8 bytes', () => {
+    const label = 'a'.repeat(32), id = 'x'.repeat(128), count = Number.MAX_SAFE_INTEGER;
+    const value = 0.0000012345678901234567; // 24 characters in JSON
+    for (const fact of [
+      { ...facts.stall, phase: 'recovered', durationMs: value, cause: label },
+      { ...facts.quality_switch, phase: 'switching', fromTrackId: id, toTrackId: id, reason: label },
+      { ...facts.recovery_action, action: label, trigger: label, method: label, mediaType: label,
+        byMs: value, rung: count, attempt: count, reason: '[redacted]' },
+      { ...facts.gap_jump, fromSec: value, toSec: value, holeSec: value, waitedMs: value },
+    ]) {
+      const projected = projectObservation({ clockId: 'test', timeMs: 0, fact }).fact;
+      expect(new TextEncoder().encode(JSON.stringify(projected)).length).toBeLessThanOrEqual(512);
+      expect(projected).toEqual(fact);
+    }
+  });
+
+  it.each([
+    { ...facts.stall, durationMs: -1 },
+    { ...facts.stall, cause: 'c'.repeat(65) },
+    { ...facts.stall, cause: 'c'.repeat(33) },
+    { ...facts.stall, cause: 'é' },
+    { ...facts.stall, cause: '' },
+    { ...facts.stall, cause: 'a"b' },
+    { ...facts.quality_switch, phase: 'committed' },
+    { ...facts.recovery_action, startGroup: '-1' },
+    { ...facts.recovery_action, reason: 'r'.repeat(65) },
+    { ...facts.recovery_action, reason: 'stall' },
+    { ...facts.gap_jump, holeSec: -0.4 },
+  ])('rejects an invalid $kind fact', fact => {
+    expect(decodeMessage(JSON.stringify({ ...batchFixture, events: [{ ...batchFixture.events[0], fact }] })).ok).toBe(false);
+  });
+
+  it('accepts a stall cause other than media-gap', () => {
+    const batch: Message = { ...batchFixture, events: [{ ...batchFixture.events[0], fact: { ...facts.stall, cause: 'decoder-starved' } }] };
     expect(decodeMessage(encodeMessage(batch))).toEqual({ ok: true, message: batch });
   });
 

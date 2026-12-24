@@ -1334,6 +1334,22 @@ describe('MoqtConnection(18) loopback — terminal-alias guard delivery timeout 
     }
   });
 
+  it('combines the SUBSCRIBER SUBSCRIBE subgroup timeout at SUBSCRIBE_OK (§8, 0x06)', async () => {
+    const { client, server } = await connectedPair(18);
+    let subReqId = -1n;
+    server.onSubscribe = (rid) => { subReqId = rid; };
+    // Publisher advertises NO timeout; the SUBSCRIBER requested a 45s subgroup
+    // timeout in its SUBSCRIBE — it must drive the alias's effective timeout.
+    const subP = client.subscribeTrack(ns('live'), nm('vid'), { subgroupDeliveryTimeout: varint(45_000n), onObject: () => { /* none */ } });
+    await flush();
+    await server.acceptSubscribe(subReqId, 9n);
+    await flush();
+    await subP;
+
+    const dts = (client as unknown as { aliasDeliveryTimeoutMs: Map<bigint, number> }).aliasDeliveryTimeoutMs;
+    expect(dts.get(9n)).toBe(45_000);
+  });
+
   it('populates the effective delivery timeout for a PUBLISH-initiated subscription (§8, both directions)', async () => {
     const { client, server } = await connectedPair(18);
     let pubReqId = -1n;
@@ -2189,6 +2205,7 @@ describe('MoqtConnection(18) loopback — coalesced reads, terminal PUBLISH_DONE
 
   it('any message after PUBLISH_DONE in the same chunk is rejected (§10.11: nothing follows the terminal message)', async () => {
     const { client, server, a, errors } = await connectedPair();
+    client.onError = error => { errors.push(error); void client.close(); };
     const seen: ControlMessage[] = [];
     client.onMessage = (m) => seen.push(m);
     const subReqId = await client.subscribe(ns('live'), nm('vid'));
@@ -2209,6 +2226,8 @@ describe('MoqtConnection(18) loopback — coalesced reads, terminal PUBLISH_DONE
     expect(seen.some((m) => m.type === 'PUBLISH_DONE')).toBe(true);
     expect(errors.some((e) => /terminal|after.*PUBLISH_DONE|PUBLISH_DONE.*terminal/i.test(e.message))).toBe(true);
     expect(client.session.state).toBe(SessionState.CLOSED);
+    expect(a.closeInfo?.closeCode).toBe(0x3);
+    expect(errors[0]).toMatchObject({ errorSource: 'control', isFatal: true, cause: expect.any(Error) });
   });
 
   it('PUBLISH_DONE terminal completion: subscriber FINs its send direction and drains to the clean peer FIN', async () => {
