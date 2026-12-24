@@ -18,7 +18,8 @@ import type { CatalogNamespaceContext, CatalogState, CatalogTrack, TrackConstrai
 import { selectTrack } from '@openmoq/msf';
 import { setQualityCatalog, type QualityController } from './quality-controller.js';
 import { preferredLanguage } from './language-preference.js';
-import { mseCanPlay,
+import { preferPlayable } from './mse-codec.js';
+import {
   buildCatalogSelection,
   resolveSelection,
   type AlternateSet,
@@ -168,14 +169,8 @@ export function composeResolvedSelection(
   // An explicit audio selector keeps its restriction: a constraint then
   // applies within that set only.
   const audioRestricted = intent.audioTrack !== undefined || intent.audioAltGroup !== undefined;
-  const audioOffered = audioRestricted
+  const audioCandidates = audioRestricted
     ? (resolved.audio ? [...resolved.audio.set.tracks] : []) : audioConsidered;
-  // Members this browser's MediaSource cannot take are left out while another
-  // remains (Safari refuses Opus in MP4 next to an AAC alternative). An
-  // explicit track is never replaced: it is validated as asked below.
-  const audioPlayable = audioOffered.filter(mseCanPlay);
-  const audioCandidates = intent.audioTrack === undefined && audioPlayable.length > 0
-    ? audioPlayable : audioOffered;
 
   const byTrack = new Map<CatalogTrack, SelectableTrack>(
     [...videoDeclared, ...audioConsidered, ...audioCandidates].map(t => [t.track, t]));
@@ -216,15 +211,17 @@ export function composeResolvedSelection(
     }
   }
 
+  // A language preference becomes a pin below. Apply it only to playable candidates.
+  const audioTracks = audioCandidates.map(member => member.track);
   const preferredAudio = wantAudio && audioPin === undefined && options.audioLanguages !== undefined
-    ? preferredLanguage(audioCandidates.map(member => member.track).filter(track => options.audioConstraints === undefined
+    ? preferredLanguage(preferPlayable(audioTracks, 'audio').filter(track => options.audioConstraints === undefined
       || selectTrack([track], options.audioConstraints) !== undefined), options.audioLanguages)
     : undefined;
 
   // ── Adopt ────────────────────────────────────────────────────────────
   const chosen = controller.selectEligibleMembers({
     videoLadder: videoLadder,
-    audioCandidates: audioCandidates.map(t => t.track),
+    audioCandidates: audioTracks,
   }, {
     ...(options.videoConstraints !== undefined ? { videoConstraints: options.videoConstraints } : {}),
     ...(options.audioConstraints !== undefined ? { audioConstraints: options.audioConstraints } : {}),
